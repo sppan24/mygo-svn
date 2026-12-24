@@ -691,7 +691,7 @@ function updateButtons() {
 
 /* ---------- Diff 窗口与日志 ---------- */
 type DiffKind = "add" | "del" | "mod";
-let diffBlocks: { first: HTMLElement; last: HTMLElement; kind: string }[] = [];
+let diffBlocks: DiffSeg[] = [];
 let diffJumpIndex = -1;
 
 const LANG_BY_EXT: Record<string, string> = {
@@ -874,8 +874,6 @@ function markRange(el: HTMLElement, start: number, end: number, kind: DiffKind) 
 }
 
 function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElement) {
-  view.innerHTML = "";
-  view.classList.add("diff-split");
 
   type DiffLineRow = {
     num: number;
@@ -1032,103 +1030,6 @@ function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElemen
   if (curSection) flushChange(curSection);
   if (pending.length > 0) headerLines.push(...pending);
 
-  const frag = document.createDocumentFragment();
-  const fullRow = (line: string, cls: string) => {
-    const div = document.createElement("div");
-    div.className = "diff-split-full " + cls;
-    div.textContent = line === "" ? " " : " " + line;
-    frag.appendChild(div);
-  };
-
-  const FOLD_CONTEXT = 4; // 同 IDEA 默认：折叠时改动上下各保留 4 行
-  const language = detectDiffLanguage(text);
-  for (const sec of sections) {
-    for (const h of sec.headers) fullRow(h, "meta");
-    if (sec.rows.length > 0) {
-      const oldHtml = highlightCodeLines(sec.oldRows.map((r) => r.text).join("\n"), language);
-      const newHtml = highlightCodeLines(sec.newRows.map((r) => r.text).join("\n"), language);
-      const listEl = document.createElement("div");
-      listEl.className = "diff-aligned";
-
-      // 连续未改动的行折叠，起始下标 -> 结束下标（不含）
-      const isCtx = (row: AlignedRow) => !row.left?.kind && !row.right?.kind;
-      const foldEnd = new Map<number, number>();
-      if (!sec.rows.every(isCtx)) {
-        for (let s = 0; s < sec.rows.length; ) {
-          if (!isCtx(sec.rows[s]!)) {
-            s++;
-            continue;
-          }
-          let e = s;
-          while (e < sec.rows.length && isCtx(sec.rows[e]!)) e++;
-          const from = s === 0 ? 0 : s + FOLD_CONTEXT;
-          const to = e === sec.rows.length ? e : e - FOLD_CONTEXT;
-          if (to - from >= 3) foldEnd.set(from, to);
-          s = e;
-        }
-      }
-
-      const makeCell = (side: "left" | "right", r: DiffLineRow | null, html?: string) => {
-        const cell = document.createElement("div");
-        cell.className = "diff-cell " + side;
-        if (!r) cell.classList.add("filler");
-        else if (r.kind) {
-          cell.classList.add(r.kind);
-          if (r.inner) cell.classList.add("inner");
-        }
-        const code = document.createElement("span");
-        code.className = "diff-code";
-        const ln = document.createElement("span");
-        ln.className = "diff-ln";
-        if (r) {
-          ln.textContent = String(r.num);
-          if (html !== undefined) code.innerHTML = html;
-          else code.textContent = r.text;
-          for (const [s, e, k] of r.marks ?? []) markRange(code, s, e, k);
-        }
-        if (side === "left") cell.append(code, ln);
-        else cell.append(ln, code);
-        return cell;
-      };
-
-      let target: HTMLElement = listEl;
-      let bodyEnd = -1;
-      sec.rows.forEach((row, idx) => {
-        const end = foldEnd.get(idx);
-        if (end !== undefined) {
-          const foldEl = document.createElement("div");
-          foldEl.className = "diff-fold";
-          foldEl.textContent = `⋯ ${end - idx} 行未更改，点击展开`;
-          const body = document.createElement("div");
-          body.hidden = true;
-          foldEl.addEventListener("click", () => {
-            body.replaceWith(...Array.from(body.children));
-            foldEl.remove();
-            drawDiffOverview();
-          });
-          listEl.append(foldEl, body);
-          target = body;
-          bodyEnd = end;
-        }
-        const rowEl = document.createElement("div");
-        rowEl.className = "diff-aligned-row";
-        const kind = row.left?.kind ?? row.right?.kind;
-        if (kind) rowEl.dataset.kind = kind;
-        const leftHtml = row.left ? oldHtml?.[row.left.hi ?? -1] : undefined;
-        const rightHtml = row.right ? newHtml?.[row.right.hi ?? -1] : undefined;
-        rowEl.append(makeCell("left", row.left, leftHtml), makeCell("right", row.right, rightHtml));
-        rowEl.addEventListener("click", () => {
-          view.querySelectorAll(".diff-aligned-row.current").forEach((r) => r.classList.remove("current"));
-          rowEl.classList.add("current");
-        });
-        target.appendChild(rowEl);
-        if (idx + 1 === bodyEnd) target = listEl;
-      });
-      frag.appendChild(listEl);
-    }
-    for (const ex of sec.extra) fullRow(ex.text, ex.cls);
-  }
-
   if (headerLines.length > 0) {
     headerEl.textContent = headerLines.join("\n");
     headerEl.hidden = false;
@@ -1136,25 +1037,297 @@ function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElemen
     headerEl.textContent = "";
     headerEl.hidden = true;
   }
-  view.appendChild(frag);
-  view.scrollTop = 0;
 
-  // 连续改动行合并为一个差异块，用于跳转与滚动条标记
-  diffBlocks = [];
-  let prevKind = "";
-  for (const row of view.querySelectorAll<HTMLElement>(".diff-aligned-row")) {
-    const kind = row.dataset.kind ?? "";
-    const last = diffBlocks[diffBlocks.length - 1];
-    if (kind && kind === prevKind && last) last.last = row;
-    else if (kind) diffBlocks.push({ first: row, last: row, kind });
-    prevKind = kind;
+  // 整理成「未改动段 / 改动段 / 标题行」的序列，交给并排布局
+  const language = detectDiffLanguage(text);
+  const doc: DiffDocItem[] = [];
+  let foldId = 0;
+  for (const sec of sections) {
+    for (const h of sec.headers) doc.push({ type: "banner", line: { text: h, cls: "meta" } });
+    const oldHtml = highlightCodeLines(sec.oldRows.map((r) => r.text).join("\n"), language);
+    const newHtml = highlightCodeLines(sec.newRows.map((r) => r.text).join("\n"), language);
+    const side = (r: DiffLineRow, html: string[] | null): DiffSideLine => ({
+      num: r.num,
+      text: r.text,
+      html: html?.[r.hi ?? -1],
+      kind: r.kind,
+      inner: r.inner,
+      marks: r.marks,
+    });
+    const isCtx = (row: AlignedRow) => !row.left?.kind && !row.right?.kind;
+    const hasHunk = !sec.rows.every(isCtx);
+    for (let s = 0; s < sec.rows.length; ) {
+      const ctx = isCtx(sec.rows[s]!);
+      let e = s;
+      while (e < sec.rows.length && isCtx(sec.rows[e]!) === ctx) e++;
+      const rows = sec.rows.slice(s, e);
+      const left = rows.flatMap((r) => (r.left ? [side(r.left, oldHtml)] : []));
+      const right = rows.flatMap((r) => (r.right ? [side(r.right, newHtml)] : []));
+      if (ctx) {
+        doc.push({ type: "ctx", id: foldId++, left, right, foldable: hasHunk, atStart: s === 0, atEnd: e === sec.rows.length });
+      } else {
+        doc.push({ type: "hunk", kind: (rows[0]!.left ?? rows[0]!.right)!.kind!, left, right });
+      }
+      s = e;
+    }
+    for (const ex of sec.extra) doc.push({ type: "banner", line: { text: ex.text, cls: ex.cls } });
   }
+  diffDoc = doc;
+  diffExpanded = new Set();
+  layoutDiff(view);
+  view.scrollTop = 0;
+  applyDiffScroll();
   diffJumpIndex = -1;
   updateDiffNav();
   drawDiffOverview();
 }
 
-// 仿 IDEA 滚动条标记：按差异块在内容中的位置画到右侧窄条上，点击跳转
+/* ---------- 并排 Diff 布局（同 IDEA / Winc） ----------
+ * 两侧各自排列自己的行，不插入占位空行：一段改动左侧占 a 行、右侧占 b 行，中间用 S 形连接带对应。
+ * 滚动位置是两侧共用的坐标：未改动的内容两侧逐行对应，每段改动按行数较多的一侧计算，段内按比例换算。
+ * 改动类型：只有右侧有为新增（绿），只有左侧有为删除（灰），两侧都有为修改（蓝）。
+ */
+const DIFF_ROW_H = 20;
+const DIFF_CONTEXT = 4; // 折叠时改动前后各保留的未改动行数
+
+type DiffSideLine = {
+  num?: number;
+  text: string;
+  html?: string;
+  kind?: DiffKind;
+  inner?: boolean;
+  marks?: WordMark[];
+  cls?: string;
+  foldId?: number;
+};
+type DiffDocItem =
+  | { type: "banner"; line: DiffSideLine }
+  | { type: "ctx"; id: number; left: DiffSideLine[]; right: DiffSideLine[]; foldable: boolean; atStart: boolean; atEnd: boolean }
+  | { type: "hunk"; kind: DiffKind; left: DiffSideLine[]; right: DiffSideLine[] };
+// 共用坐标中的一段：[pos, pos+len) 对应左侧 [l0, l0+ln)、右侧 [r0, r0+rn)
+type DiffSeg = { pos: number; len: number; l0: number; ln: number; r0: number; rn: number; kind?: DiffKind };
+
+let diffDoc: DiffDocItem[] = [];
+let diffExpanded = new Set<number>();
+let diffSegs: DiffSeg[] = [];
+let diffTotal = 0;
+let dv: {
+  view: HTMLElement;
+  spacer: HTMLDivElement;
+  viewport: HTMLDivElement;
+  rows: HTMLDivElement[][]; // [左侧代码, 左侧行号], [右侧代码, 右侧行号]
+  rowEls: HTMLElement[][][];
+  codes: HTMLDivElement[];
+  ribbon: SVGSVGElement;
+} | null = null;
+let diffScrollFrame = 0;
+
+function layoutDiff(view: HTMLElement) {
+  const L: DiffSideLine[] = [];
+  const R: DiffSideLine[] = [];
+  const segs: DiffSeg[] = [];
+  let pos = 0;
+  const same = (l: DiffSideLine[], r: DiffSideLine[]) => {
+    if (l.length === 0) return;
+    segs.push({ pos, len: l.length, l0: L.length, ln: l.length, r0: R.length, rn: r.length });
+    L.push(...l);
+    R.push(...r);
+    pos += l.length;
+  };
+  for (const b of diffDoc) {
+    if (b.type === "banner") {
+      same([b.line], [b.line]);
+    } else if (b.type === "hunk") {
+      const len = Math.max(b.left.length, b.right.length);
+      segs.push({ pos, len, l0: L.length, ln: b.left.length, r0: R.length, rn: b.right.length, kind: b.kind });
+      L.push(...b.left);
+      R.push(...b.right);
+      pos += len;
+    } else {
+      // 文件开头只保留改动前的上下文，结尾只保留改动后的上下文；只隐藏一行时不折叠
+      const n = b.left.length;
+      const head = b.atStart ? 0 : DIFF_CONTEXT;
+      const tail = b.atEnd ? 0 : DIFF_CONTEXT;
+      if (b.foldable && !diffExpanded.has(b.id) && n > head + tail + 1) {
+        same(b.left.slice(0, head), b.right.slice(0, head));
+        const fold: DiffSideLine = { text: `⋯ ${n - head - tail} 行未更改，点击展开`, cls: "fold", foldId: b.id };
+        same([fold], [fold]);
+        same(b.left.slice(n - tail), b.right.slice(n - tail));
+      } else {
+        same(b.left, b.right);
+      }
+    }
+  }
+  diffSegs = segs;
+  diffTotal = pos;
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  view.innerHTML = "";
+  const spacer = document.createElement("div");
+  spacer.className = "dv-spacer";
+  const viewport = document.createElement("div");
+  viewport.className = "dv-viewport";
+  const pane = (cls: string) => {
+    const p = document.createElement("div");
+    p.className = cls;
+    const rows = document.createElement("div");
+    rows.className = "dv-rows";
+    p.appendChild(rows);
+    return [p, rows] as const;
+  };
+  const [codeL, rowsCodeL] = pane("dv-code left");
+  const [gutL, rowsGutL] = pane("dv-gutter left");
+  const [gutR, rowsGutR] = pane("dv-gutter right");
+  const [codeR, rowsCodeR] = pane("dv-code right");
+  const ribbon = document.createElementNS(svgNS, "svg");
+  ribbon.setAttribute("class", "dv-ribbon");
+  viewport.append(codeL, gutL, ribbon, gutR, codeR);
+  spacer.appendChild(viewport);
+  view.appendChild(spacer);
+
+  const build = (lines: DiffSideLine[], codeRows: HTMLDivElement, gutRows: HTMLDivElement) => {
+    const codeEls: HTMLElement[] = [];
+    const gutEls: HTMLElement[] = [];
+    const codeFrag = document.createDocumentFragment();
+    const gutFrag = document.createDocumentFragment();
+    for (const s of lines) {
+      const cls = "dv-row" + (s.kind ? " " + s.kind : "") + (s.inner ? " inner" : "") + (s.cls ? " " + s.cls : "");
+      const code = document.createElement("div");
+      code.className = cls;
+      if (s.html !== undefined) code.innerHTML = s.html;
+      else code.textContent = s.text;
+      for (const [a, b, k] of s.marks ?? []) markRange(code, a, b, k);
+      const gut = document.createElement("div");
+      gut.className = cls;
+      gut.textContent = s.num === undefined ? "" : String(s.num);
+      if (s.foldId !== undefined) {
+        const id = s.foldId;
+        const expand = () => {
+          diffExpanded.add(id);
+          const top = view.scrollTop;
+          layoutDiff(view);
+          view.scrollTop = top;
+          applyDiffScroll();
+          drawDiffOverview();
+        };
+        code.addEventListener("click", expand);
+        gut.addEventListener("click", expand);
+      }
+      codeFrag.appendChild(code);
+      gutFrag.appendChild(gut);
+      codeEls.push(code);
+      gutEls.push(gut);
+    }
+    codeRows.appendChild(codeFrag);
+    gutRows.appendChild(gutFrag);
+    return [codeEls, gutEls];
+  };
+  const elsL = build(L, rowsCodeL, rowsGutL);
+  const elsR = build(R, rowsCodeR, rowsGutR);
+
+  // 一侧没有行的改动：在该侧的插入位置画一条横线
+  for (const seg of segs) {
+    if (!seg.kind) continue;
+    const marks: [number, number, HTMLDivElement[]][] = [];
+    if (seg.ln === 0) marks.push([seg.l0, 0, [rowsCodeL, rowsGutL]]);
+    if (seg.rn === 0) marks.push([seg.r0, 0, [rowsCodeR, rowsGutR]]);
+    for (const [at, , containers] of marks) {
+      for (const c of containers) {
+        const line = document.createElement("div");
+        line.className = "dv-insert " + seg.kind;
+        line.style.top = `${at * DIFF_ROW_H}px`;
+        c.appendChild(line);
+      }
+    }
+  }
+
+  // 两侧横向滚动保持一致
+  let syncing = false;
+  const syncX = (from: HTMLDivElement, to: HTMLDivElement) =>
+    from.addEventListener("scroll", () => {
+      if (syncing) return;
+      syncing = true;
+      to.scrollLeft = from.scrollLeft;
+      syncing = false;
+    });
+  syncX(codeL, codeR);
+  syncX(codeR, codeL);
+
+  dv = {
+    view,
+    spacer,
+    viewport,
+    rows: [
+      [rowsCodeL, rowsGutL],
+      [rowsCodeR, rowsGutR],
+    ],
+    rowEls: [elsL, elsR],
+    codes: [codeL, codeR],
+    ribbon,
+  };
+  diffBlocks = segs.filter((s) => s.kind);
+  sizeDiffViewport();
+}
+
+function sizeDiffViewport() {
+  if (!dv) return;
+  const h = dv.view.clientHeight;
+  dv.viewport.style.height = `${h}px`;
+  dv.spacer.style.height = `${Math.max(h, diffTotal * DIFF_ROW_H)}px`;
+}
+
+// 共用坐标 pos（行）在某一侧对应的行号（可为小数）
+function diffSideAt(side: 0 | 1, pos: number): number {
+  let lo = 0;
+  let hi = diffSegs.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (diffSegs[mid]!.pos <= pos) lo = mid;
+    else hi = mid - 1;
+  }
+  const seg = diffSegs[lo];
+  if (!seg) return pos;
+  const [s0, sn] = side === 0 ? [seg.l0, seg.ln] : [seg.r0, seg.rn];
+  const t = pos - seg.pos;
+  if (t >= seg.len) return s0 + sn + (t - seg.len);
+  return s0 + (t * sn) / seg.len;
+}
+
+function applyDiffScroll() {
+  if (!dv) return;
+  const pos = dv.view.scrollTop / DIFF_ROW_H;
+  const off = [diffSideAt(0, pos) * DIFF_ROW_H, diffSideAt(1, pos) * DIFF_ROW_H] as const;
+  dv.rows.forEach((pair, side) => {
+    for (const el of pair) el.style.transform = `translateY(${-off[side]!}px)`;
+  });
+  // 连接带：从左侧改动的上下沿过渡到右侧改动的上下沿
+  const w = dv.ribbon.clientWidth;
+  const h = dv.viewport.clientHeight;
+  const c = w / 2;
+  let svg = "";
+  for (const seg of diffBlocks) {
+    const lt = seg.l0 * DIFF_ROW_H - off[0];
+    const lb = (seg.l0 + seg.ln) * DIFF_ROW_H - off[0];
+    const rt = seg.r0 * DIFF_ROW_H - off[1];
+    const rb = (seg.r0 + seg.rn) * DIFF_ROW_H - off[1];
+    if (Math.max(lb, rb) < 0 || Math.min(lt, rt) > h) continue;
+    svg += `<path class="dv-band ${seg.kind}" d="M0 ${lt}C${c} ${lt} ${c} ${rt} ${w} ${rt}L${w} ${rb}C${c} ${rb} ${c} ${lb} 0 ${lb}Z"/>`;
+  }
+  dv.ribbon.innerHTML = svg;
+}
+
+function onDiffScroll() {
+  cancelAnimationFrame(diffScrollFrame);
+  diffScrollFrame = requestAnimationFrame(applyDiffScroll);
+}
+
+function onDiffResize() {
+  sizeDiffViewport();
+  applyDiffScroll();
+  drawDiffOverview();
+}
+
+// 仿 IDEA 滚动条标记：按差异块在共用坐标中的位置画到右侧窄条上，点击跳转
 function drawDiffOverview() {
   const ov = $<HTMLDivElement>("#native-diff-overview");
   const view = $<HTMLDivElement>("#native-diff-content");
@@ -1163,15 +1336,13 @@ function drawDiffOverview() {
   const vr = view.getBoundingClientRect();
   ov.style.top = `${vr.top}px`;
   ov.style.height = `${vr.height}px`;
-  if (view.scrollHeight === 0) return;
-  const scale = vr.height / view.scrollHeight;
+  if (diffTotal === 0) return;
+  const scale = vr.height / diffTotal;
   diffBlocks.forEach((b, i) => {
-    const top = b.first.getBoundingClientRect().top - vr.top + view.scrollTop;
-    const bottom = b.last.getBoundingClientRect().bottom - vr.top + view.scrollTop;
     const mark = document.createElement("div");
     mark.className = "diff-overview-mark " + b.kind;
-    mark.style.top = `${top * scale}px`;
-    mark.style.height = `${Math.max(3, (bottom - top) * scale)}px`;
+    mark.style.top = `${b.pos * scale}px`;
+    mark.style.height = `${Math.max(3, b.len * scale)}px`;
     mark.addEventListener("click", () => jumpToDiff(i));
     ov.appendChild(mark);
   });
@@ -1192,15 +1363,14 @@ function jumpDiff(delta: number) {
 }
 
 function jumpToDiff(index: number) {
-  const target = diffBlocks[index]?.first;
-  if (!target) return;
+  const seg = diffBlocks[index];
+  if (!seg || !dv) return;
   diffJumpIndex = index;
-  const view = $<HTMLDivElement>("#native-diff-content");
-  // 同步移动当前行（光标）高亮到跳转目标变更块
-  view.querySelectorAll(".diff-aligned-row.current").forEach((el) => el.classList.remove("current"));
-  target.classList.add("current");
-  const top = target.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 24;
-  view.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  // 标出当前跳转到的改动
+  dv.view.querySelectorAll(".dv-row.current").forEach((el) => el.classList.remove("current"));
+  dv.rowEls[0]!.forEach((els) => els.slice(seg.l0, seg.l0 + seg.ln).forEach((el) => el.classList.add("current")));
+  dv.rowEls[1]!.forEach((els) => els.slice(seg.r0, seg.r0 + seg.rn).forEach((el) => el.classList.add("current")));
+  dv.view.scrollTo({ top: Math.max(0, (seg.pos - 3) * DIFF_ROW_H), behavior: "smooth" });
   updateDiffNav();
 }
 
@@ -2270,7 +2440,8 @@ async function initDiffWindow() {
       jumpDiff(e.key === "ArrowDown" ? 1 : -1);
     }
   });
-  window.addEventListener("resize", drawDiffOverview);
+  view.addEventListener("scroll", onDiffScroll);
+  window.addEventListener("resize", onDiffResize);
 }
 
 if (new URLSearchParams(location.search).has("diff")) {

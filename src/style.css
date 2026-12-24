@@ -508,45 +508,6 @@ body.diff-only #app { display: none !important; }
   overflow: auto;
   padding: 10px 14px;
 }
-.diff-content.diff-split {
-  padding: 0;
-  background-image: linear-gradient(
-    to right,
-    transparent calc(50% - 1px),
-    var(--border) calc(50% - 1px),
-    var(--border) 50%,
-    transparent 50%
-  );
-  background-size: 100% 100%;
-  background-repeat: no-repeat;
-}
-#diff-content .detail-placeholder { padding: 10px 14px; }
-.diff-ln {
-  width: 46px;
-  flex: none;
-  padding-right: 8px;
-  text-align: right;
-  color: var(--muted);
-  user-select: none;
-  border-right: 1px solid var(--border);
-  margin-right: 8px;
-  font-variant-numeric: tabular-nums;
-}
-.diff-code {
-  flex: 1;
-  min-width: 0;
-  padding-right: 8px;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-.diff-split-full {
-  padding: 0 10px;
-  white-space: pre-wrap;
-  line-height: 18px;
-  min-height: 18px;
-}
-.diff-split-full.meta { color: var(--muted); font-weight: 600; }
-.diff-split-full.hunk { color: var(--accent); }
 .modal h2 { margin: 0; font-size: 16px; }
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
 .field .row { display: flex; gap: 6px; }
@@ -701,83 +662,58 @@ body.diff-only #app { display: none !important; }
 .hljs-variable, .hljs-params, .hljs-template-variable { color: #bcbec4; }
 .hljs-meta .hljs-keyword { color: #cf8e6d; }
 
-/* IDEA 式左右对齐 Diff 布局 */
-.diff-aligned {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
+/* 并排 Diff（同 IDEA / Winc）：新增绿、删除灰、修改蓝；各层颜色按比例叠在底色上 */
+.native-diff {
+  --dv-card: #1e1f22;
+  --dv-add: #5fbfa0;
+  --dv-mod: #72a7ec;
+  --dv-del: #9da1a8;
+  --dv-del-mark: #eb7f6c;
 }
-.diff-aligned-row {
-  display: flex;
-  width: 100%;
-  line-height: 20px;
-  min-height: 20px;
-}
-.diff-cell {
-  width: 50%;
-  flex: 0 0 50%;
-  min-width: 0;
-  display: flex;
-  align-items: flex-start;
-  background: #1e1f22;
-}
-.diff-cell .diff-code {
-  flex: 1;
-  min-width: 0;
-  padding: 0 8px;
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: #bcbec4;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
-}
-.diff-cell.left .diff-code { padding-left: 10px; }
-.diff-cell.right .diff-code { padding-right: 10px; }
-.diff-cell .diff-ln {
-  width: 52px;
+.native-diff .diff-content { padding: 0; }
+.dv-spacer { position: relative; }
+.dv-viewport { position: sticky; top: 0; display: flex; overflow: hidden; }
+.dv-code, .dv-gutter { position: relative; overflow: hidden; }
+.dv-code { flex: 1 1 0; min-width: 0; overflow-x: auto; }
+.dv-gutter {
   flex: none;
-  padding: 0 8px;
+  width: 52px;
   color: #6c707e;
   font-size: 12px;
-  background: #1e1f22;
   user-select: none;
   font-variant-numeric: tabular-nums;
-  margin-right: 0;
 }
-.diff-cell.left .diff-ln {
-  border-left: 1px solid #2b2d30;
-  text-align: right;
+.dv-gutter.left { text-align: right; }
+.dv-ribbon { flex: none; width: 36px; height: 100%; }
+.dv-rows { position: relative; min-width: 100%; width: max-content; will-change: transform; }
+.dv-row { height: 20px; line-height: 20px; white-space: pre; padding: 0 10px; color: #bcbec4; }
+.dv-gutter .dv-row { padding: 0 8px; }
+.dv-row.add, .dv-insert.add, .dv-band.add, .diff-overview-mark.add { --k: var(--dv-add); --k-mark: var(--dv-add); }
+.dv-row.mod, .dv-insert.mod, .dv-band.mod, .diff-overview-mark.mod { --k: var(--dv-mod); --k-mark: var(--dv-mod); }
+.dv-row.del, .dv-insert.del, .dv-band.del, .diff-overview-mark.del { --k: var(--dv-del); --k-mark: var(--dv-del-mark); }
+/* 改动行与连接带底色 16%，改了的字 31%，带子边线与插入线 38%，滚动条标记 72% */
+.dv-row.add, .dv-row.mod, .dv-row.del { background: color-mix(in srgb, var(--k) 16%, var(--dv-card)); }
+.dv-gutter .dv-row.add, .dv-gutter .dv-row.mod, .dv-gutter .dv-row.del { color: #dfe1e5; }
+.dv-row .diff-word { background: color-mix(in srgb, var(--k) 31%, var(--dv-card)); border-radius: 3px; }
+.dv-insert {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  margin-top: -0.5px;
+  background: color-mix(in srgb, var(--k) 38%, var(--dv-card));
+  pointer-events: none;
 }
-.diff-cell.right .diff-ln {
-  border-right: 1px solid #2b2d30;
-  text-align: left;
-  padding-left: 8px;
-  padding-right: 4px;
+.dv-band {
+  fill: color-mix(in srgb, var(--k) 16%, var(--dv-card));
+  stroke: color-mix(in srgb, var(--k) 38%, var(--dv-card));
+  stroke-width: 1;
 }
-/* IDEA Darcula 配色：新增绿、修改蓝、删除灰；有行内差异时整行变浅、改动的词用原色 */
-.diff-cell.add { background: #294436; }
-.diff-cell.mod { background: #385570; }
-.diff-cell.del { background: #484a4a; }
-.diff-cell.inner.mod { background: color-mix(in srgb, #385570 45%, #1e1f22); }
-.diff-cell.add .diff-ln,
-.diff-cell.mod .diff-ln,
-.diff-cell.del .diff-ln { background: transparent; color: #dfe1e5; border-color: transparent; }
-.diff-word { border-radius: 2px; }
-.diff-word.add { background: #2f6a42; }
-.diff-word.mod { background: #3f6a9a; }
-.diff-word.del { background: #5c5f5f; }
-/* 折叠的未改动区域 */
-.diff-fold {
-  text-align: center;
-  line-height: 22px;
-  font-size: 12px;
-  color: #7a7e85;
-  background: #2b2d30;
-  border-block: 1px solid #393b40;
-  cursor: pointer;
-  user-select: none;
-}
-.diff-fold:hover { color: #bcbec4; }
+.dv-row.current { filter: brightness(1.3); }
+.dv-row.fold { background: #2b2d30; color: #7a7e85; font-size: 12px; cursor: pointer; }
+.dv-row.fold:hover { color: #bcbec4; }
+.dv-row.meta { color: #7a7e85; font-weight: 600; }
+.dv-row.hunk { color: var(--accent); }
 /* 右侧滚动条差异标记 */
 .diff-overview {
   position: fixed;
@@ -793,21 +729,7 @@ body.diff-only #app { display: none !important; }
   border-radius: 1px;
   pointer-events: auto;
   cursor: pointer;
+  background: color-mix(in srgb, var(--k-mark) 72%, var(--dv-card));
 }
-.diff-overview-mark.add { background: #5a9a6b; }
-.diff-overview-mark.mod { background: #5a8acb; }
-.diff-overview-mark.del { background: #8c8f91; }
 .diff-nav { align-items: center; }
 .diff-nav-count { font-size: 11px; color: #9da0a8; font-variant-numeric: tabular-nums; }
-/* 另一侧缺失的行：斜纹占位 */
-.diff-cell.filler { background: repeating-linear-gradient(135deg, #2b2d30 0 2px, #1e1f22 2px 7px); }
-.diff-cell.filler .diff-ln { background: transparent; }
-.diff-aligned-row:hover .diff-cell,
-.diff-aligned-row.current .diff-cell {
-  box-shadow: inset 0 0 0 999px rgba(255, 255, 255, 0.07);
-}
-.diff-aligned-row:hover .diff-ln,
-.diff-aligned-row.current .diff-ln {
-  color: #bcbec4;
-  background: #2b2d30;
-}
