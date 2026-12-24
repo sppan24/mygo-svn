@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MygoSVN</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="sidebar">
+        <div class="side-actions">
+          <button id="btn-open" title="打开本地已有的工作副本">打开工作副本</button>
+          <button id="btn-checkout" class="secondary">检出仓库</button>
+        </div>
+        <div class="side-label">工作副本</div>
+        <div id="wc-list" class="wc-list"></div>
+      </aside>
+
+      <main class="main">
+        <div id="empty" class="empty">
+          <div class="empty-title">还没有工作副本</div>
+          <div class="muted">点击左侧“打开工作副本”或“检出仓库”开始</div>
+        </div>
+
+        <div id="workspace" hidden>
+          <header class="wc-header">
+            <div class="wc-title">
+              <div id="wc-name" class="wc-name"></div>
+              <div id="wc-url" class="muted wc-url"></div>
+            </div>
+            <div class="actions">
+              <button id="btn-refresh">刷新</button>
+              <button id="btn-update">更新</button>
+              <button id="btn-cleanup">清理</button>
+              <button id="btn-commit">提交</button>
+            </div>
+          </header>
+
+          <div class="toolbar">
+            <button id="btn-revert">还原</button>
+            <button id="btn-delete">删除</button>
+            <span class="spacer"></span>
+            <span id="sel-info" class="muted"></span>
+            <button id="btn-log">日志</button>
+          </div>
+
+          <div class="content">
+            <section class="list-pane">
+              <div class="pane-tabs">
+                <button class="pane-tab active" data-tree-tab="files">全部文件</button>
+                <button class="pane-tab" data-tree-tab="changes">改动文件 <span id="changes-count" class="muted"></span></button>
+                <button class="pane-tab" id="pane-tab-revision" data-tree-tab="revision" hidden>
+                  <span id="revision-tab-label">版本变更</span>
+                  <span id="revision-tab-close" class="tab-close" title="关闭">×</span>
+                </button>
+              </div>
+              <div id="files-pane" class="tree-pane">
+                <div class="table-head">
+                  <label class="col-check check"><input type="checkbox" id="check-all" /></label>
+                  <span class="col-status">状态</span>
+                  <span class="col-path">文件</span>
+                </div>
+                <div id="status-list" class="status-list"></div>
+                <div id="status-empty" class="muted empty-small" hidden>工作副本为空</div>
+              </div>
+              <div id="changes-pane" class="tree-pane" hidden>
+                <div class="table-head">
+                  <span class="col-check"></span>
+                  <span class="col-status">状态</span>
+                  <span class="col-path">文件</span>
+                  <span class="view-switch">
+                    <button class="view-btn" data-view="tree">树状</button>
+                    <button class="view-btn active" data-view="flat">平铺</button>
+                  </span>
+                </div>
+                <div id="changes-list" class="status-list"></div>
+                <div id="changes-empty" class="muted empty-small" hidden>没有本地改动</div>
+              </div>
+              <div id="revision-pane" class="tree-pane" hidden>
+                <div class="table-head">
+                  <span class="col-check"></span>
+                  <span class="col-status">状态</span>
+                  <span class="col-path">文件</span>
+                  <span class="view-switch">
+                    <button class="view-btn" data-rev-view="tree">树状</button>
+                    <button class="view-btn active" data-rev-view="flat">平铺</button>
+                  </span>
+                </div>
+                <div id="revision-list" class="status-list"></div>
+                <div id="revision-empty" class="muted empty-small" hidden>该版本没有文件变更</div>
+              </div>
+            </section>
+
+            <section class="detail-pane">
+              <div class="tabs">
+                <span class="pane-title">日志</span>
+                <span id="detail-title" class="muted detail-title"></span>
+              </div>
+              <div id="log-view" class="detail-body"></div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 检出仓库 -->
+    <div id="checkout-modal" class="modal-backdrop" hidden>
+      <div class="modal modal-wide">
+        <h2>检出远程仓库</h2>
+        <label class="field">
+          <span>仓库地址</span>
+          <div class="row">
+            <input id="checkout-url" type="text" placeholder="https://example.com/svn/repo/trunk 或 svn://..." autocomplete="off" />
+            <button id="btn-browse-remote">浏览</button>
+          </div>
+        </label>
+        <div id="remote-panel" class="remote-panel" hidden>
+          <div class="remote-head">
+            <span id="remote-current" class="mono"></span>
+            <button id="btn-remote-up" class="small">上一级</button>
+          </div>
+          <div id="remote-list" class="remote-list"></div>
+        </div>
+        <label class="field">
+          <span>检出到目录</span>
+          <div class="row">
+            <input id="checkout-dest" type="text" placeholder="/path/to/local/folder" autocomplete="off" />
+            <button id="btn-choose-dest">选择目录</button>
+          </div>
+        </label>
+        <div class="modal-actions">
+          <button class="modal-cancel">取消</button>
+          <button id="btn-do-checkout" class="primary">检出</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 提交 -->
+    <div id="commit-modal" class="modal-backdrop" hidden>
+      <div class="modal">
+        <h2>提交更改</h2>
+        <div class="muted">将提交以下 <span id="commit-count">0</span> 项更改：</div>
+        <div id="commit-files" class="commit-files mono"></div>
+        <label class="field">
+          <span>提交说明</span>
+          <textarea id="commit-message" rows="4" placeholder="描述本次修改..."></textarea>
+        </label>
+        <div class="modal-actions">
+          <button class="modal-cancel">取消</button>
+          <button id="btn-do-commit" class="primary">提交</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 原生 Diff 窗口页面 -->
+    <div id="native-diff" class="native-diff" hidden>
+      <div id="native-diff-header" class="diff-file-header mono" hidden></div>
+      <div id="native-diff-content" class="diff-content mono"></div>
+    </div>
+
+    <!-- 通用确认/消息 -->
+    <div id="message-modal" class="modal-backdrop" hidden>
+      <div class="modal">
+        <h2 id="message-title"></h2>
+        <pre id="message-body" class="message-body"></pre>
+        <div class="modal-actions">
+          <button id="message-cancel" class="modal-cancel" hidden>取消</button>
+          <button id="message-ok" class="primary">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="busy" class="busy" hidden>
+      <div class="busy-box"><span class="spinner"></span><span id="busy-text">处理中...</span></div>
+    </div>
+    <div id="toast" class="toast" hidden></div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

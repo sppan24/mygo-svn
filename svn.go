@@ -1,0 +1,776 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo"
+)
+
+// WorkingCopy is a local SVN working copy remembered by the app.
+type WorkingCopy struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	Revision  string `json:"revision"`
+	RepoRoot  string `json:"repoRoot"`
+}
+
+// StatusEntry is one item reported by svn status.
+type StatusEntry struct {
+	Path        string `json:"path"`
+	RelPath     string `json:"relPath"`
+	Status      string `json:"status"`
+	PropStatus  string `json:"propStatus"`
+	Revision    string `json:"revision"`
+	Kind        string `json:"kind"`
+	Conflicted  bool   `json:"conflicted"`
+}
+
+// TreeEntry is one file or directory in the working copy tree.
+type TreeEntry struct {
+	Path       string `json:"path"`
+	RelPath    string `json:"relPath"`
+	Name       string `json:"name"`
+	IsDir      bool   `json:"isDir"`
+	Status     string `json:"status"`
+	Conflicted bool   `json:"conflicted"`
+}
+
+// LogEntry is one revision in svn log.
+type LogEntry struct {
+	Revision string `json:"revision"`
+	Author   string `json:"author"`
+	Date     string `json:"date"`
+	Message  string `json:"message"`
+}
+
+// RemoteEntry is one child of an SVN URL.
+type RemoteEntry struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Size     string `json:"size"`
+	Revision string `json:"revision"`
+	Author   string `json:"author"`
+	Date     string `json:"date"`
+}
+
+// SVNService exposes SVN operations to the frontend.
+type SVNService struct {
+	mu       sync.Mutex
+	items    []WorkingCopy
+	file     string
+	diffs    map[string]string
+	nextDiff int
+}
+
+// NewSVNService loads the saved working copy list.
+func NewSVNService() (*SVNService, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(base, "MygoSVN")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	s := &SVNService{file: filepath.Join(dir, "working-copies.json"), diffs: map[string]string{}}
+	// 从旧目录 svn-client 迁移记录
+	oldDir := filepath.Join(base, "svn-client")
+	oldFile := filepath.Join(oldDir, "working-copies.json")
+	if _, err := os.Stat(s.file); os.IsNotExist(err) {
+		if data, err := os.ReadFile(oldFile); err == nil {
+			if os.WriteFile(s.file, data, 0o644) == nil {
+				_ = os.Remove(oldFile)
+				_ = os.Remove(oldDir)
+			}
+		}
+	}
+	if data, err := os.ReadFile(s.file); err == nil {
+		_ = json.Unmarshal(data, &s.items)
+	}
+	return s, nil
+}
+
+func (s *SVNService) saveLocked() error {
+	data, err := json.MarshalIndent(s.items, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.file, data, 0o644)
+}
+
+func runSvn(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "svn", args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", errors.New("操作已取消")
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = out
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return out, errors.New(msg)
+	}
+	return out, nil
+}
+
+type infoXML struct {
+	Entry struct {
+		Kind      string `xml:"kind,attr"`
+		Revision  string `xml:"revision,attr"`
+		URL       string `xml:"url"`
+		RepoRoot  string `xml:"repository>root"`
+	} `xml:"entry"`
+}
+
+func readWC(ctx context.Context, path string) (WorkingCopy, error) {
+	out, err := runSvn(ctx, "info", "--xml", "--", path)
+	if err != nil {
+		return WorkingCopy{}, err
+	}
+	var info infoXML
+	if err := xml.Unmarshal([]byte(out), &info); err != nil {
+		return WorkingCopy{}, fmt.Errorf("解析 svn info 失败: %w", err)
+	}
+	abs, _ := filepath.Abs(path)
+	return WorkingCopy{
+		Path:     abs,
+		Name:     filepath.Base(abs),
+		URL:      info.Entry.URL,
+		Revision: info.Entry.Revision,
+		RepoRoot: info.Entry.RepoRoot,
+	}, nil
+}
+
+// List returns the saved working copies.
+func (s *SVNService) List() []WorkingCopy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]WorkingCopy{}, s.items...)
+}
+
+// OpenDirectory asks the user for a directory and returns its path ("" if canceled).
+func (s *SVNService) OpenDirectory(ctx context.Context, title string) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      mygo.CallerWindow(ctx),
+		Title:       title,
+		Directory:   true,
+		CreateDirectories: true,
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// OpenWorkingCopy asks for a local directory and adds it as a working copy.
+func (s *SVNService) OpenWorkingCopy(ctx context.Context) (*WorkingCopy, error) {
+	dir, err := s.OpenDirectory(ctx, "选择本地 SVN 工作副本")
+	if err != nil || dir == "" {
+		return nil, err
+	}
+	wc, err := s.Add(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &wc, nil
+}
+
+// Add adds an existing local working copy to the list.
+func (s *SVNService) Add(path string) (WorkingCopy, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return WorkingCopy{}, errors.New("路径不能为空")
+	}
+	wc, err := readWC(context.Background(), path)
+	if err != nil {
+		return WorkingCopy{}, fmt.Errorf("不是有效的 SVN 工作副本: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, it := range s.items {
+		if it.Path == wc.Path {
+			s.items[i] = wc
+			return wc, s.saveLocked()
+		}
+	}
+	s.items = append(s.items, wc)
+	sort.Slice(s.items, func(i, j int) bool { return s.items[i].Name < s.items[j].Name })
+	return wc, s.saveLocked()
+}
+
+// Remove forgets a working copy from the list (files on disk are untouched).
+func (s *SVNService) Remove(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.items[:0]
+	for _, it := range s.items {
+		if it.Path != path {
+			out = append(out, it)
+		}
+	}
+	s.items = out
+	return s.saveLocked()
+}
+
+// Refresh updates the saved revision info of all working copies.
+func (s *SVNService) Refresh(ctx context.Context) []WorkingCopy {
+	s.mu.Lock()
+	items := append([]WorkingCopy{}, s.items...)
+	s.mu.Unlock()
+	changed := false
+	for i, wc := range items {
+		if fresh, err := readWC(ctx, wc.Path); err == nil {
+			items[i] = fresh
+			changed = true
+		}
+	}
+	if changed {
+		s.mu.Lock()
+		s.items = items
+		_ = s.saveLocked()
+		s.mu.Unlock()
+	}
+	return items
+}
+
+// OpenDiffWindow opens a native window that displays the given unified diff.
+// shortcut: diff contents stay in memory until the app exits; clean up if large diffs are opened often.
+func (s *SVNService) OpenDiffWindow(title string, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("没有可显示的差异内容")
+	}
+	s.mu.Lock()
+	if s.diffs == nil {
+		s.diffs = map[string]string{}
+	}
+	s.nextDiff++
+	id := fmt.Sprintf("d%d", s.nextDiff)
+	s.diffs[id] = text
+	s.mu.Unlock()
+	mygo.NewWindow(mygo.WindowOptions{
+		Title:           title,
+		Width:           1100,
+		Height:          760,
+		MinWidth:        520,
+		MinHeight:       320,
+		BackgroundColor: "#1e1e1e",
+		StateKey:        "diff",
+		URL:             "/?diff=" + id,
+	})
+	return nil
+}
+
+// GetDiff returns the diff content for a native diff window.
+func (s *SVNService) GetDiff(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	text, ok := s.diffs[id]
+	if !ok {
+		return "", errors.New("差异内容不存在或已过期")
+	}
+	return text, nil
+}
+
+type statusXML struct {
+	Target struct {
+		Entries []struct {
+			Path string `xml:"path,attr"`
+			WC   struct {
+				Item         string `xml:"item,attr"`
+				Props        string `xml:"props,attr"`
+				Revision     string `xml:"revision,attr"`
+				TreeConflict string `xml:"tree-conflicted,attr"`
+				Kind         string `xml:"kind,attr"`
+			} `xml:"wc-status"`
+			Repos struct {
+				Kind string `xml:"kind,attr"`
+			} `xml:"repos-status"`
+		} `xml:"entry"`
+	} `xml:"target"`
+}
+
+// Status returns changed entries of a working copy.
+// 使用 -v 以包含已删除/缺失目录下的所有受控文件，再过滤掉无变化的条目。
+func (s *SVNService) Status(ctx context.Context, root string) ([]StatusEntry, error) {
+	out, err := runSvn(ctx, "status", "--xml", "-v", "--", root)
+	if err != nil {
+		return nil, err
+	}
+	var parsed statusXML
+	if err := xml.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("解析 svn status 失败: %w", err)
+	}
+	res := make([]StatusEntry, 0, len(parsed.Target.Entries))
+	for _, e := range parsed.Target.Entries {
+		abs := e.Path
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(root, abs)
+		}
+		rel, err := filepath.Rel(root, abs)
+		if err != nil {
+			rel = abs
+		}
+		kind := e.WC.Kind
+		if kind == "" {
+			kind = e.Repos.Kind
+		}
+		itemNormal := e.WC.Item == "normal" || e.WC.Item == "none" || e.WC.Item == ""
+		propsNormal := e.WC.Props == "normal" || e.WC.Props == "none" || e.WC.Props == ""
+		if itemNormal && propsNormal && e.WC.TreeConflict != "true" {
+			continue
+		}
+		item := e.WC.Item
+		if item == "none" || item == "" {
+			item = e.WC.Props
+		}
+		res = append(res, StatusEntry{
+			Path:       abs,
+			RelPath:    filepath.ToSlash(rel),
+			Status:     item,
+			PropStatus: e.WC.Props,
+			Revision:   e.WC.Revision,
+			Kind:       kind,
+			Conflicted: e.WC.TreeConflict == "true" || item == "conflicted" || item == "tree-conflicted",
+		})
+	}
+	sort.Slice(res, func(i, j int) bool { return res[i].RelPath < res[j].RelPath })
+	return res, nil
+}
+
+// Tree lists every file and directory of a working copy with its status.
+func (s *SVNService) Tree(ctx context.Context, root string) ([]TreeEntry, error) {
+	statuses, err := s.Status(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]StatusEntry, len(statuses))
+	for _, e := range statuses {
+		byPath[e.Path] = e
+	}
+	res := make([]TreeEntry, 0)
+	seen := make(map[string]bool)
+	err = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == root {
+			return nil
+		}
+		if d.IsDir() && d.Name() == ".svn" {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
+		entry := TreeEntry{
+			Path:    p,
+			RelPath: filepath.ToSlash(rel),
+			Name:    d.Name(),
+			IsDir:   d.IsDir(),
+			Status:  "normal",
+		}
+		if st, ok := byPath[p]; ok {
+			entry.Status = st.Status
+			entry.Conflicted = st.Conflicted
+		}
+		seen[p] = true
+		res = append(res, entry)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// 已删除/缺失等不再存在于磁盘的条目，从 svn status 补回
+	for _, st := range statuses {
+		if seen[st.Path] || st.RelPath == "." || st.RelPath == "" || st.Status == "unversioned" || st.Status == "ignored" {
+			continue
+		}
+		isDir := false
+		// 已删除/缺失的条目从工作副本元数据查询类型，空目录也能正确识别
+		if kind, err := runSvn(ctx, "info", "--show-item", "kind", "--", st.Path); err == nil {
+			isDir = strings.TrimSpace(kind) == "dir"
+		} else {
+			prefix := st.RelPath + "/"
+			for _, other := range statuses {
+				if strings.HasPrefix(other.RelPath, prefix) {
+					isDir = true
+					break
+				}
+			}
+			if !isDir {
+				for _, other := range res {
+					if strings.HasPrefix(other.RelPath, prefix) {
+						isDir = true
+						break
+					}
+				}
+			}
+		}
+		res = append(res, TreeEntry{
+			Path:       st.Path,
+			RelPath:    st.RelPath,
+			Name:       filepath.Base(st.Path),
+			IsDir:      isDir,
+			Status:     st.Status,
+			Conflicted: st.Conflicted,
+		})
+	}
+	sort.Slice(res, func(i, j int) bool { return res[i].RelPath < res[j].RelPath })
+	return res, nil
+}
+
+// Update runs svn update on a working copy.
+func (s *SVNService) Update(ctx context.Context, root string) (string, error) {
+	out, err := runSvn(ctx, "update", "--non-interactive", "--", root)
+	if out == "" && err == nil {
+		out = "已是最新版本"
+	}
+	return out, err
+}
+
+// Cleanup runs svn cleanup on a working copy.
+func (s *SVNService) Cleanup(ctx context.Context, root string) (string, error) {
+	return runSvn(ctx, "cleanup", "--", root)
+}
+
+// AddPaths schedules paths for addition.
+func (s *SVNService) AddPaths(ctx context.Context, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return "", errors.New("请先选择未版本控制的文件")
+	}
+	args := append([]string{"add", "--parents", "--"}, paths...)
+	out, err := runSvn(ctx, args...)
+	if err == nil && out == "" {
+		out = "已添加到版本控制"
+	}
+	return out, err
+}
+
+// DeletePaths schedules paths for deletion.
+func (s *SVNService) DeletePaths(ctx context.Context, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return "", errors.New("请先选择要删除的文件")
+	}
+	args := append([]string{"delete", "--force", "--"}, paths...)
+	out, err := runSvn(ctx, args...)
+	if err == nil && out == "" {
+		out = "已标记删除"
+	}
+	return out, err
+}
+
+// Revert discards local modifications of paths.
+func (s *SVNService) Revert(ctx context.Context, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return "", errors.New("请先选择要还原的文件")
+	}
+	args := append([]string{"revert", "-R", "--"}, paths...)
+	out, err := runSvn(ctx, args...)
+	if err == nil && out == "" {
+		out = "已还原"
+	}
+	return out, err
+}
+
+// Commit commits the given paths with message.
+func (s *SVNService) Commit(ctx context.Context, paths []string, message string) (string, error) {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return "", errors.New("提交说明不能为空")
+	}
+	if len(paths) == 0 {
+		return "", errors.New("没有要提交的文件")
+	}
+	args := append([]string{"commit", "--non-interactive", "-m", message, "--"}, paths...)
+	return runSvn(ctx, args...)
+}
+
+// Diff returns the local diff of a path.
+// Unversioned files are shown as a new-file diff so they can be previewed too.
+func (s *SVNService) Diff(ctx context.Context, path string) (string, error) {
+	out, err := runSvn(ctx, "diff", "--", path)
+	if err != nil {
+		if synthetic, ok := unversionedDiff(path); ok {
+			return synthetic, nil
+		}
+		return out, err
+	}
+	if strings.TrimSpace(out) == "" {
+		out = "没有本地差异"
+	}
+	return out, nil
+}
+
+func unversionedDiff(path string) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() > 2<<20 {
+		return "", false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		return "", false
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	var b strings.Builder
+	name := filepath.Base(path)
+	b.WriteString("Index: " + name + "\n")
+	b.WriteString(strings.Repeat("=", 67) + "\n")
+	b.WriteString("--- /dev/null\n")
+	b.WriteString("+++ " + name + "\n")
+	b.WriteString(fmt.Sprintf("@@ -0,0 +1,%d @@\n", len(lines)))
+	for _, l := range lines {
+		b.WriteString("+" + l + "\n")
+	}
+	return b.String(), true
+}
+
+// RevisionFile is one file changed in a revision.
+type RevisionFile struct {
+	Path         string `json:"path"`
+	Action       string `json:"action"`
+	Kind         string `json:"kind"`
+	CopyFromPath string `json:"copyFromPath,omitempty"`
+	CopyFromRev  string `json:"copyFromRev,omitempty"`
+}
+
+func repoRootURL(ctx context.Context, path string) string {
+	rootURL, err := runSvn(ctx, "info", "--show-item", "repos-root-url", "--", path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(rootURL), "/")
+}
+
+// DiffRevision returns all changes made in one revision across the repository.
+func (s *SVNService) DiffRevision(ctx context.Context, path string, revision string) (string, error) {
+	revision = strings.TrimSpace(revision)
+	if revision == "" {
+		return "", errors.New("缺少版本号")
+	}
+	target := repoRootURL(ctx, path)
+	args := []string{"diff", "-c", revision}
+	if target != "" {
+		args = append(args, "--", target)
+	}
+	out, err := runSvn(ctx, args...)
+	if err == nil && strings.TrimSpace(out) == "" {
+		out = "该版本没有文本差异"
+	}
+	return out, err
+}
+
+type revisionFilesXML struct {
+	Entries []struct {
+		Paths []struct {
+			Action       string `xml:"action,attr"`
+			Kind         string `xml:"kind,attr"`
+			CopyFromPath string `xml:"copyfrom-path,attr"`
+			CopyFromRev  string `xml:"copyfrom-rev,attr"`
+			Path         string `xml:",chardata"`
+		} `xml:"paths>path"`
+	} `xml:"logentry"`
+}
+
+// RevisionFiles lists the files changed in one revision.
+func (s *SVNService) RevisionFiles(ctx context.Context, path string, revision string) ([]RevisionFile, error) {
+	revision = strings.TrimSpace(revision)
+	if revision == "" {
+		return nil, errors.New("缺少版本号")
+	}
+	root := repoRootURL(ctx, path)
+	if root == "" {
+		return nil, errors.New("无法确定仓库根地址")
+	}
+	out, err := runSvn(ctx, "log", "--xml", "-v", "-r", revision, "--non-interactive", "--", root)
+	if err != nil {
+		return nil, err
+	}
+	var parsed revisionFilesXML
+	if err := xml.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("解析提交文件列表失败: %w", err)
+	}
+	res := make([]RevisionFile, 0)
+	for _, e := range parsed.Entries {
+		for _, p := range e.Paths {
+			res = append(res, RevisionFile{
+				Path:         strings.TrimSpace(p.Path),
+				Action:       p.Action,
+				Kind:         p.Kind,
+				CopyFromPath: p.CopyFromPath,
+				CopyFromRev:  p.CopyFromRev,
+			})
+		}
+	}
+	return res, nil
+}
+
+// DiffRevisionFile returns the diff of one file in a revision.
+func (s *SVNService) DiffRevisionFile(ctx context.Context, path string, revision string, filePath string) (string, error) {
+	revision = strings.TrimSpace(revision)
+	filePath = strings.TrimSpace(filePath)
+	if revision == "" || filePath == "" {
+		return "", errors.New("缺少版本号或文件路径")
+	}
+	root := repoRootURL(ctx, path)
+	if root == "" {
+		return "", errors.New("无法确定仓库根地址")
+	}
+	// 带 peg 版本，确保历史路径（如改名、复制来源）定位到该版本
+	target := root + "/" + strings.TrimLeft(filePath, "/") + "@" + revision
+	out, err := runSvn(ctx, "diff", "-c", revision, "--", target)
+	if err == nil && strings.TrimSpace(out) == "" {
+		out = "该文件在此版本没有文本差异"
+	}
+	return out, err
+}
+
+type logXML struct {
+	Entries []struct {
+		Revision string `xml:"revision,attr"`
+		Author   string `xml:"author"`
+		Date     string `xml:"date"`
+		Msg      string `xml:"msg"`
+	} `xml:"logentry"`
+}
+
+func logTargetURL(ctx context.Context, path string) string {
+	// 工作副本目录的 BASE 版本可能落后于仓库，优先按对应的仓库 URL 查询历史。
+	if u, err := runSvn(ctx, "info", "--show-item", "url", "--", path); err == nil && strings.TrimSpace(u) != "" {
+		return strings.TrimSpace(u)
+	}
+	return path
+}
+
+func (s *SVNService) runLog(ctx context.Context, args []string) ([]LogEntry, error) {
+	out, err := runSvn(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var parsed logXML
+	if err := xml.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("解析 svn log 失败: %w", err)
+	}
+	res := make([]LogEntry, 0, len(parsed.Entries))
+	for _, e := range parsed.Entries {
+		res = append(res, LogEntry{Revision: e.Revision, Author: e.Author, Date: e.Date, Message: e.Msg})
+	}
+	return res, nil
+}
+
+// Log returns recent revisions for a path.
+func (s *SVNService) Log(ctx context.Context, path string, limit int) ([]LogEntry, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	target := logTargetURL(ctx, path)
+	return s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "--", target})
+}
+
+// LogMore returns older revisions for a path, starting below beforeRevision.
+func (s *SVNService) LogMore(ctx context.Context, path string, limit int, beforeRevision string) ([]LogEntry, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	start, err := strconv.Atoi(strings.TrimSpace(beforeRevision))
+	if err != nil || start < 1 {
+		return nil, errors.New("缺少有效的起始版本号")
+	}
+	target := logTargetURL(ctx, path)
+	return s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "-r", fmt.Sprintf("%d:1", start), "--", target})
+}
+
+type listXML struct {
+	List struct {
+		Entries []struct {
+			Kind   string `xml:"kind,attr"`
+			Name   string `xml:"name"`
+			Size   string `xml:"size"`
+			Commit struct {
+				Revision string `xml:"revision,attr"`
+				Author   string `xml:"author"`
+				Date     string `xml:"date"`
+			} `xml:"commit"`
+		} `xml:"entry"`
+	} `xml:"list"`
+}
+
+// ListRemote lists the children of a repository URL.
+func (s *SVNService) ListRemote(ctx context.Context, url string) ([]RemoteEntry, error) {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return nil, errors.New("仓库地址不能为空")
+	}
+	out, err := runSvn(ctx, "list", "--xml", "--non-interactive", url)
+	if err != nil {
+		return nil, err
+	}
+	var parsed listXML
+	if err := xml.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("解析仓库目录失败: %w", err)
+	}
+	res := make([]RemoteEntry, 0, len(parsed.List.Entries))
+	for _, e := range parsed.List.Entries {
+		res = append(res, RemoteEntry{
+			Name: e.Name, Kind: e.Kind, Size: e.Size,
+			Revision: e.Commit.Revision, Author: e.Commit.Author, Date: e.Commit.Date,
+		})
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if (res[i].Kind == "dir") != (res[j].Kind == "dir") {
+			return res[i].Kind == "dir"
+		}
+		return res[i].Name < res[j].Name
+	})
+	return res, nil
+}
+
+// Checkout checks out url into dest and adds the result to the list.
+func (s *SVNService) Checkout(ctx context.Context, url, dest string) (string, error) {
+	url = strings.TrimSpace(url)
+	dest = strings.TrimSpace(dest)
+	if url == "" {
+		return "", errors.New("仓库地址不能为空")
+	}
+	if dest == "" {
+		return "", errors.New("请选择检出目录")
+	}
+	dest, err := filepath.Abs(dest)
+	if err != nil {
+		return "", err
+	}
+	out, err := runSvn(ctx, "checkout", "--non-interactive", url, dest)
+	if err != nil {
+		return out, err
+	}
+	if _, err := s.Add(dest); err != nil {
+		return out, fmt.Errorf("检出完成，但加入列表失败: %w", err)
+	}
+	return out, nil
+}
