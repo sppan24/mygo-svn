@@ -1,0 +1,33 @@
+name: App CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      amd64:
+        description: 'Also build Intel (amd64) dmg/zip'
+        type: boolean
+        default: false
+
+concurrency:
+  group: app-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: checks & dmg
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    uses: ./.github/workflows/app-build-macos.yml
+    with:
+      version: ''
+      test: true
+      arches: ${{ inputs.amd64 && 'arm64 amd64' || 'arm64' }}
+      retention-days: 3

@@ -1,0 +1,109 @@
+name: App build (macOS)
+
+# Reusable macOS build workflow: checks (go test + typecheck), builds each
+# requested architecture with `mygo build`, and uploads dmg + zip artifacts.
+#
+# app-ci.yml      -> version: '',       arches: arm64 (PR check + test dmg)
+# app-release.yml -> version: <bumped>, arches: arm64 amd64
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version stamped into the build (empty: use mygo.config.ts)'
+        required: false
+        type: string
+        default: ''
+      arches:
+        description: 'Space-separated architectures to package (arm64 amd64)'
+        required: false
+        type: string
+        default: 'arm64 amd64'
+      test:
+        description: 'Run go test and typecheck first'
+        required: false
+        type: boolean
+        default: true
+      retention-days:
+        description: 'Artifact retention days'
+        required: false
+        type: number
+        default: 7
+
+env:
+  APP_NAME: MygoSVN
+
+jobs:
+  build:
+    name: macOS (${{ inputs.arches }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: |
+          bun install --frozen-lockfile
+          if ! command -v svnadmin >/dev/null 2>&1 || ! command -v svn >/dev/null 2>&1; then
+            brew install subversion
+          fi
+
+      - name: Test
+        if: inputs.test
+        run: |
+          set -euo pipefail
+          go test ./...
+          bun run typecheck
+
+      - name: Build and package
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCHES: ${{ inputs.arches }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          for ARCH in $ARCHES; do
+            echo "::group::$ARCH"
+            if [ -n "${VERSION:-}" ]; then
+              bunx mygo build -platform "darwin/$ARCH" -version "$VERSION"
+            else
+              bunx mygo build -platform "darwin/$ARCH"
+            fi
+            APP="build/darwin-$ARCH/$APP_NAME.app"
+            test -d "$APP"
+            DMG="$(ls -t build/darwin-$ARCH/*.dmg | head -1)"
+            cp "$DMG" "$OUT/$APP_NAME-darwin-$ARCH.dmg"
+            ditto -c -k --keepParent "$APP" "$OUT/$APP_NAME-darwin-$ARCH.zip"
+            echo "::endgroup::"
+          done
+          ls -la "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        if: contains(inputs.arches, 'arm64')
+        with:
+          name: MygoSVN-darwin-arm64
+          path: |
+            ${{ runner.temp }}/out/MygoSVN-darwin-arm64.dmg
+            ${{ runner.temp }}/out/MygoSVN-darwin-arm64.zip
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+      - uses: actions/upload-artifact@v4
+        if: contains(inputs.arches, 'amd64')
+        with:
+          name: MygoSVN-darwin-amd64
+          path: |
+            ${{ runner.temp }}/out/MygoSVN-darwin-amd64.dmg
+            ${{ runner.temp }}/out/MygoSVN-darwin-amd64.zip
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
