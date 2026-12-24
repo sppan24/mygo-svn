@@ -6,6 +6,34 @@ const $ = <T extends HTMLElement = any>(sel: string) => document.querySelector<T
 // 禁用页面右键菜单（主窗口与 Diff 窗口共用）
 document.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
+// 自定义右键菜单：只在需要的行上弹出
+function showContextMenu(ev: MouseEvent, items: { label: string; action: () => void }[]) {
+  ev.preventDefault();
+  const menu = $<HTMLDivElement>("#ctx-menu");
+  menu.innerHTML = "";
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.className = "ctx-item";
+    btn.textContent = it.label;
+    btn.addEventListener("click", () => {
+      menu.hidden = true;
+      it.action();
+    });
+    menu.appendChild(btn);
+  }
+  menu.hidden = false;
+  const { width, height } = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(ev.clientX, innerWidth - width - 4)}px`;
+  menu.style.top = `${Math.min(ev.clientY, innerHeight - height - 4)}px`;
+}
+const hideContextMenu = () => ($("#ctx-menu").hidden = true);
+document.addEventListener("mousedown", (ev) => {
+  if (!$("#ctx-menu").contains(ev.target as Node)) hideContextMenu();
+});
+document.addEventListener("scroll", hideContextMenu, true);
+document.addEventListener("keydown", (ev) => ev.key === "Escape" && hideContextMenu());
+window.addEventListener("blur", hideContextMenu);
+
 const STATUS_LABELS: Record<string, string> = {
   modified: "修改",
   added: "新增",
@@ -40,11 +68,79 @@ let logTarget: { path: string; relPath: string } | null = null;
 let logMoreAvailable = false;
 let logLoadingMore = false;
 let logLoadSeq = 0;
-let logClickTimer = 0;
 const LOG_PAGE_SIZE = 50;
-const LOG_CLICK_DELAY = 250;
 let changesView: "tree" | "flat" = "flat";
 let logVisible = false;
+let logHighlight: string | null = null;
+
+// 每个 tab（全部文件 / 改动文件 / 各版本变更）各自保存一份日志面板状态，切 tab 时整体换入换出
+interface LogState {
+  activePath: string | null;
+  logs: LogEntry[];
+  target: { path: string; relPath: string } | null;
+  moreAvailable: boolean;
+  visible: boolean;
+  highlight: string | null;
+  title: string;
+  scroll: number;
+  stale: boolean;
+}
+const logStates = new Map<string, LogState>();
+let logKey = "files";
+
+function tabActivePath(key: string): string | null {
+  return key === logKey ? activePath : (logStates.get(key)?.activePath ?? null);
+}
+
+function swapLogState(next: string) {
+  if (next === logKey) return;
+  const prevScroll = $("#log-view").scrollTop;
+  logStates.set(logKey, {
+    activePath,
+    logs: currentLogs,
+    target: logTarget,
+    moreAvailable: logMoreAvailable,
+    visible: logVisible,
+    highlight: logHighlight,
+    title: $("#detail-title").textContent ?? "",
+    scroll: prevScroll,
+    stale: false,
+  });
+  logKey = next;
+  // 丢弃上一个 tab 还没返回的日志请求
+  logLoadSeq++;
+  logLoadingMore = false;
+  const saved = logStates.get(next);
+  const rev = revisionTabs.find((t) => t.key === next);
+  if (saved) {
+    ({ activePath, logs: currentLogs, target: logTarget, moreAvailable: logMoreAvailable, visible: logVisible } = saved);
+    logHighlight = saved.highlight;
+    $("#detail-title").textContent = saved.title;
+  } else if (rev) {
+    // 新打开的版本 tab 沿用来源 tab 的日志，并高亮该版本
+    logHighlight = rev.revision;
+  } else {
+    activePath = null;
+    currentLogs = [];
+    logTarget = null;
+    logMoreAvailable = false;
+    logVisible = false;
+    logHighlight = null;
+  }
+  updateLogPane();
+  for (const sel of ["#status-list", "#changes-list"]) {
+    $<HTMLDivElement>(sel).querySelectorAll<HTMLElement>(".status-row").forEach((el) => {
+      el.classList.toggle("active", el.dataset.path === activePath);
+    });
+  }
+  if (!logVisible) return;
+  if (!logTarget || saved?.stale) {
+    void loadLog();
+    return;
+  }
+  renderLogs(currentLogs);
+  $("#log-view").scrollTop = saved ? saved.scroll : prevScroll;
+}
 
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -189,7 +285,6 @@ async function reloadList() {
 async function selectWorkingCopy(wc: WorkingCopy) {
   if (busy) return;
   if (current && current.path === wc.path) return;
-  clearTimeout(logClickTimer);
   current = wc;
   tree = [];
   collapsed = new Set<string>();
@@ -200,8 +295,15 @@ async function selectWorkingCopy(wc: WorkingCopy) {
   activePath = null;
   logVisible = false;
   currentLogs = [];
+  logTarget = null;
+  logHighlight = null;
+  logStates.clear();
+  logKey = "files";
   for (const t of revisionTabs) t.btn.remove();
   revisionTabs = [];
+  for (const t of fileLogTabs) t.btn.remove();
+  fileLogTabs = [];
+  activeFileLogKey = null;
   activeRevisionKey = null;
   revisionLoadSeq++;
   $("#revision-list").innerHTML = "";
@@ -277,6 +379,15 @@ async function loadStatus() {
   }
   selected = new Set(tree.filter((e) => versioned(e) && e.status !== "missing" && e.status !== "normal").map((e) => e.path));
   if (activePath && activePath !== current.path && !tree.some((e) => e.path === activePath)) activePath = null;
+  for (const s of logStates.values()) {
+    if (s.activePath && s.activePath !== current.path && !tree.some((e) => e.path === s.activePath)) s.activePath = null;
+    s.stale = true;
+  }
+  for (const t of fileLogTabs) {
+    t.loaded = false;
+    t.error = "";
+  }
+  if (!$("#filelog-pane").hidden) renderFileLog();
   renderTrees();
   updateButtons();
   if (logVisible) await loadLog();
@@ -364,7 +475,7 @@ function renderTreeInto(
     for (const node of items) {
       const e = node.entry;
       const row = document.createElement("div");
-      row.className = "status-row" + (e.path === activePath ? " active" : "") + (e.isDir ? " is-dir" : "");
+      row.className = "status-row" + (e.path === tabActivePath(listSel === "#changes-list" ? "changes" : "files") ? " active" : "") + (e.isDir ? " is-dir" : "");
       row.dataset.path = e.path;
 
       let checkWrap: HTMLElement;
@@ -425,20 +536,20 @@ function renderTreeInto(
       pathEl.append(arrow, iconEl, nameEl);
 
       row.append(checkWrap, statusCol, pathEl);
-      row.addEventListener("click", () => {
+      const select = () => {
         activePath = e.path;
-        document.querySelectorAll<HTMLElement>(".status-row").forEach((el) => {
+        list.querySelectorAll<HTMLElement>(".status-row").forEach((el) => {
           el.classList.toggle("active", el.dataset.path === activePath);
         });
-        showLogPane();
-        // 延迟加载日志，避免双击打开 Diff 时触发两次日志刷新
-        clearTimeout(logClickTimer);
-        logClickTimer = window.setTimeout(() => {
-          if (activePath === e.path) void loadLog();
-        }, LOG_CLICK_DELAY);
+      };
+      row.addEventListener("click", select);
+      row.addEventListener("contextmenu", (ev) => {
+        select();
+        // 未纳入版本控制或尚未提交的文件没有历史
+        if (e.isDir || !versioned(e) || e.status === "added") return;
+        showContextMenu(ev, [{ label: "在新 tab 中查看文件日志", action: () => openFileLogTab(e) }]);
       });
       row.addEventListener("dblclick", () => {
-        clearTimeout(logClickTimer);
         if (e.isDir) {
           if (flat) return;
           if (collapsedSet.has(e.path)) collapsedSet.delete(e.path);
@@ -457,18 +568,26 @@ function renderTreeInto(
   renderNodes(nodes, 0);
 }
 
-type PaneTab = "files" | "changes" | "revision";
+type PaneTab = "files" | "changes" | "revision" | "filelog";
 
 function switchTreeTab(tab: PaneTab) {
+  swapLogState(
+    tab === "revision" ? (activeRevisionKey ?? "files") : tab === "filelog" ? (activeFileLogKey ?? "files") : tab,
+  );
   document.querySelectorAll<HTMLButtonElement>(".pane-tab[data-tree-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.treeTab === tab);
   });
   $("#files-pane").hidden = tab !== "files";
   $("#changes-pane").hidden = tab !== "changes";
   $("#revision-pane").hidden = tab !== "revision";
+  $("#filelog-pane").hidden = tab !== "filelog";
   for (const t of revisionTabs) {
     t.btn.classList.toggle("active", tab === "revision" && t.key === activeRevisionKey);
   }
+  for (const t of fileLogTabs) {
+    t.btn.classList.toggle("active", tab === "filelog" && t.key === activeFileLogKey);
+  }
+  if (tab === "filelog") renderFileLog();
   if (tab === "revision") {
     syncRevisionViewButtons();
     renderRevisionList();
@@ -1090,7 +1209,8 @@ $<HTMLButtonElement>("#diff-next-btn").addEventListener("click", () => jumpDiff(
 
 async function showDiffText(title: string, text: string) {
   try {
-    await SVNService.openDiffWindow(title, text);
+    // 同一工作副本中标题相同（同一文件、同一版本）的 Diff 复用同一个窗口
+    await SVNService.openDiffWindow(`${current?.path ?? ""}::${title}`, title, text);
   } catch (e) {
     await showMessage("打开 Diff 窗口失败", errorText(e));
   }
@@ -1273,18 +1393,12 @@ function closeRevisionTab(key: string) {
   if (idx < 0) return;
   const [removed] = revisionTabs.splice(idx, 1);
   removed?.btn.remove();
-  if (activeRevisionKey !== key) return;
-  const next = revisionTabs[idx] ?? revisionTabs[idx - 1] ?? null;
-  activeRevisionKey = next ? next.key : null;
-  if (next && !$("#revision-pane").hidden) {
-    syncRevisionViewButtons();
-    renderRevisionList();
-    for (const t of revisionTabs) {
-      t.btn.classList.toggle("active", t.key === activeRevisionKey);
-    }
-  } else if (!$("#revision-pane").hidden) {
-    switchTreeTab("changes");
+  if (activeRevisionKey === key) {
+    const next = revisionTabs[idx] ?? revisionTabs[idx - 1] ?? null;
+    activeRevisionKey = next ? next.key : null;
+    if (!$("#revision-pane").hidden) switchTreeTab(next ? "revision" : "changes");
   }
+  logStates.delete(key);
 }
 
 interface RevNode {
@@ -1345,6 +1459,7 @@ function createRevisionRow(opts: {
   onArrow?: () => void;
   onClick: () => void;
   onDblClick?: () => void;
+  onContextMenu?: (ev: MouseEvent) => void;
 }): HTMLDivElement {
   const row = document.createElement("div");
   row.className = "status-row" + (opts.active ? " active" : "") + (opts.isDir ? " is-dir" : "");
@@ -1393,6 +1508,7 @@ function createRevisionRow(opts: {
   row.append(checkHolder, statusCol, pathEl);
   row.addEventListener("click", opts.onClick);
   if (opts.onDblClick) row.addEventListener("dblclick", opts.onDblClick);
+  if (opts.onContextMenu) row.addEventListener("contextmenu", opts.onContextMenu);
   return row;
 }
 
@@ -1431,6 +1547,12 @@ function renderRevisionList() {
     selectFile(f);
     void openRevisionFileDiff(st, f);
   };
+  const fileMenu = (f: RevisionFile) => (ev: MouseEvent) => {
+    selectFile(f);
+    showContextMenu(ev, [
+      { label: "在新 tab 中查看文件日志", action: () => void openRevisionFileLog(st, f.path.replace(/^\/+/, "")) },
+    ]);
+  };
 
   if (st.view === "flat") {
     for (const f of st.files) {
@@ -1446,6 +1568,7 @@ function renderRevisionList() {
         collapsed: false,
         onClick: () => selectFile(f),
         onDblClick: () => openFile(f),
+        onContextMenu: f.kind === "dir" ? undefined : fileMenu(f),
       });
       list.appendChild(row);
     }
@@ -1493,12 +1616,29 @@ function renderRevisionList() {
           if (n.file) selectFile(n.file);
         },
         onDblClick: n.isDir || !n.file ? undefined : () => openFile(n.file!),
+        onContextMenu: n.isDir || !n.file ? undefined : fileMenu(n.file),
       });
       list.appendChild(row);
       if (n.isDir && !isCollapsed) renderNodes(n.children, depth + 1);
     }
   };
   renderNodes(nodes, 0);
+}
+
+// 版本变更 tab 中的条目按该版本时的仓库地址定位；被删除的条目改用删除前一个版本
+async function revisionItemTarget(st: RevisionTabState, key: string) {
+  const rf = st.files.find((f) => f.path.replace(/^\/+/, "") === key);
+  const peg = rf?.action === "D" ? String(Number(st.revision) - 1) : st.revision;
+  const path = await SVNService.fileURL(st.lookupPath, "/" + key, peg);
+  return { path, relPath: `${key}@${peg}`, name: `${key.split("/").pop()}@${peg}` };
+}
+
+async function openRevisionFileLog(st: RevisionTabState, key: string) {
+  try {
+    openFileLogTab(await revisionItemTarget(st, key));
+  } catch (e) {
+    await showMessage("打开文件日志失败", errorText(e));
+  }
 }
 
 async function openRevisionFileDiff(st: RevisionTabState, f: RevisionFile) {
@@ -1531,22 +1671,23 @@ async function openRevisionFileDiff(st: RevisionTabState, f: RevisionFile) {
   await showDiffText(`r${revision} · ${f.path.replace(/^\/+/, "")}`, text);
 }
 
-async function loadLog() {
+async function loadLog(target?: { path: string; relPath: string }) {
   if (!current) return;
   const seq = ++logLoadSeq;
   logLoadingMore = false;
   logMoreAvailable = false;
   const view = $<HTMLDivElement>("#log-view");
-  const path = activePath || current.path;
-  const titleEl = $("#detail-title");
-  const entry = activePath ? tree.find((e) => e.path === activePath) : null;
-  titleEl.textContent = entry ? entry.relPath : "整个工作副本";
+  const t = target ?? logTarget ?? { path: current.path, relPath: "." };
+  const path = t.path;
+  $("#detail-title").textContent = t.relPath === "." ? "整个工作副本" : t.relPath;
+  // 先记下日志对象，加载失败时刷新仍针对同一对象
+  logTarget = t;
+  currentLogs = [];
   view.innerHTML = `<div class="detail-placeholder">加载中...</div>`;
   try {
     const logs = await SVNService.log(path, LOG_PAGE_SIZE);
-    if (seq !== logLoadSeq || (activePath || current.path) !== path) return;
+    if (seq !== logLoadSeq) return;
     currentLogs = logs;
-    logTarget = { path, relPath: entry ? entry.relPath : "." };
     logMoreAvailable = logs.length >= LOG_PAGE_SIZE;
     renderLogs(logs, true);
   } catch (e) {
@@ -1591,6 +1732,205 @@ async function loadMoreLogs() {
   }
 }
 
+function logEntryEl(log: LogEntry) {
+  const wrap = document.createElement("div");
+  wrap.className = "log-entry";
+  const head = document.createElement("div");
+  head.className = "log-head";
+  const rev = document.createElement("span");
+  rev.className = "log-rev";
+  rev.textContent = "r" + log.revision;
+  const meta = document.createElement("span");
+  meta.className = "log-meta";
+  const when = log.date ? new Date(log.date).toLocaleString("zh-CN") : "";
+  meta.textContent = [log.author, when].filter(Boolean).join(" · ");
+  head.append(rev, meta);
+  const msg = document.createElement("div");
+  msg.className = "log-msg";
+  msg.textContent = log.message || "（无提交说明）";
+  wrap.append(head, msg);
+  return { wrap, head };
+}
+
+/* ---------- 文件日志 tab ---------- */
+interface FileLogTabState {
+  key: string;
+  path: string;
+  relPath: string;
+  logs: LogEntry[];
+  loaded: boolean;
+  loading: boolean;
+  moreAvailable: boolean;
+  error: string;
+  activeRev: string | null;
+  scroll: number;
+  btn: HTMLButtonElement;
+}
+
+let fileLogTabs: FileLogTabState[] = [];
+let activeFileLogKey: string | null = null;
+
+function activeFileLogTab(): FileLogTabState | null {
+  return fileLogTabs.find((t) => t.key === activeFileLogKey) ?? null;
+}
+
+// path 可以是本地路径，也可以是带 peg 版本的仓库 URL（来自版本变更 tab）
+function openFileLogTab(entry: { path: string; relPath: string; name: string }) {
+  const key = `${current?.path ?? ""}::log::${entry.path}`;
+  if (!fileLogTabs.some((t) => t.key === key)) {
+    const btn = document.createElement("button");
+    btn.className = "pane-tab";
+    btn.title = entry.relPath;
+    const label = document.createElement("span");
+    label.textContent = `${entry.name} 日志`;
+    const close = document.createElement("span");
+    close.className = "tab-close";
+    close.title = "关闭";
+    close.textContent = "×";
+    btn.append(label, close);
+    close.addEventListener("click", (ev: MouseEvent) => {
+      ev.stopPropagation();
+      closeFileLogTab(key);
+    });
+    btn.addEventListener("click", () => {
+      activeFileLogKey = key;
+      switchTreeTab("filelog");
+    });
+    fileLogTabs.push({
+      key,
+      path: entry.path,
+      relPath: entry.relPath,
+      logs: [],
+      loaded: false,
+      loading: false,
+      moreAvailable: false,
+      error: "",
+      activeRev: null,
+      scroll: 0,
+      btn,
+    });
+    $<HTMLSpanElement>("#revision-tabs").appendChild(btn);
+  }
+  activeFileLogKey = key;
+  switchTreeTab("filelog");
+}
+
+function closeFileLogTab(key: string) {
+  const idx = fileLogTabs.findIndex((t) => t.key === key);
+  if (idx < 0) return;
+  const [removed] = fileLogTabs.splice(idx, 1);
+  removed?.btn.remove();
+  if (activeFileLogKey === key) {
+    const next = fileLogTabs[idx] ?? fileLogTabs[idx - 1] ?? null;
+    activeFileLogKey = next ? next.key : null;
+    if (!$("#filelog-pane").hidden) switchTreeTab(next ? "filelog" : "files");
+  }
+  logStates.delete(key);
+}
+
+async function loadFileLog(st: FileLogTabState, more = false) {
+  if (st.loading) return;
+  const before = Number(st.logs[st.logs.length - 1]?.revision) - 1;
+  if (more && !(before >= 1)) {
+    st.moreAvailable = false;
+  } else {
+    st.loading = true;
+    st.error = "";
+    if (activeFileLogKey === st.key) renderFileLog();
+    try {
+      const logs = more
+        ? await SVNService.logMore(st.path, LOG_PAGE_SIZE, String(before))
+        : await SVNService.log(st.path, LOG_PAGE_SIZE);
+      const seen = new Set(more ? st.logs.map((l) => l.revision) : []);
+      const fresh = logs.filter((l) => !seen.has(l.revision));
+      st.logs = more ? st.logs.concat(fresh) : logs;
+      st.moreAvailable = logs.length >= LOG_PAGE_SIZE && fresh.length > 0;
+      st.loaded = true;
+    } catch (e) {
+      if (more) toast(errorText(e), true);
+      else st.error = errorText(e);
+    } finally {
+      st.loading = false;
+    }
+  }
+  if (activeFileLogKey === st.key && !$("#filelog-pane").hidden) renderFileLog();
+}
+
+function renderFileLog() {
+  const view = $<HTMLDivElement>("#filelog-list");
+  const st = activeFileLogTab();
+  view.innerHTML = "";
+  if (!st) return;
+  if (!st.loaded && !st.loading && !st.error) {
+    void loadFileLog(st);
+    return;
+  }
+  if (st.error) {
+    view.innerHTML = `<div class="detail-placeholder">${esc(st.error)}</div>`;
+    return;
+  }
+  if (!st.loaded) {
+    view.innerHTML = `<div class="detail-placeholder">加载中...</div>`;
+    return;
+  }
+  if (st.logs.length === 0) {
+    view.innerHTML = `<div class="detail-placeholder">暂无日志</div>`;
+    return;
+  }
+  for (const log of st.logs) {
+    const { wrap } = logEntryEl(log);
+    wrap.classList.add("clickable");
+    wrap.title = "双击查看该版本中此文件的 Diff";
+    if (log.revision === st.activeRev) wrap.classList.add("active");
+    wrap.addEventListener("click", () => {
+      st.activeRev = log.revision;
+      view.querySelectorAll(".log-entry.active").forEach((el) => el.classList.remove("active"));
+      wrap.classList.add("active");
+    });
+    wrap.addEventListener("dblclick", () => {
+      window.getSelection()?.removeAllRanges();
+      void openPathRevisionDiff(st.path, st.relPath, log.revision);
+    });
+    view.appendChild(wrap);
+  }
+  if (st.moreAvailable || st.loading) {
+    const moreBtn = document.createElement("button");
+    moreBtn.className = "small log-more";
+    moreBtn.textContent = st.loading ? "加载中..." : "加载更多";
+    moreBtn.disabled = st.loading;
+    moreBtn.addEventListener("click", () => void loadFileLog(st, true));
+    view.appendChild(moreBtn);
+  }
+  view.scrollTop = st.scroll;
+}
+
+$<HTMLDivElement>("#filelog-list").addEventListener("scroll", (ev) => {
+  const st = activeFileLogTab();
+  if (st) st.scroll = (ev.currentTarget as HTMLDivElement).scrollTop;
+});
+
+// 工作副本相对路径 → 仓库相对路径，让各入口打开的同一文件同一版本 Diff 标题一致
+function repoRelPath(relPath: string): string {
+  const root = current?.repoRoot ?? "";
+  const prefix = root && current!.url.startsWith(root) ? decodeURIComponent(current!.url.slice(root.length)) : "";
+  return [prefix.replace(/^\/+|\/+$/g, ""), relPath === "." ? "" : relPath].filter(Boolean).join("/") || relPath;
+}
+
+// path 为本地路径或带 peg 的仓库 URL；查看它在某个版本的改动
+async function openPathRevisionDiff(path: string, relPath: string, revision: string) {
+  try {
+    const text = await SVNService.diffFile(path, revision);
+    if (text.trim() === "该文件在此版本没有文本差异") {
+      await showMessage("没有文本差异", "该版本没有文本差异");
+      return;
+    }
+    const name = path.includes("://") ? relPath.replace(/@\d+$/, "") : repoRelPath(relPath);
+    await showDiffText(`r${revision} · ${name === "." ? "整个工作副本" : name}`, text);
+  } catch (e) {
+    await showMessage("查看 Diff 失败", errorText(e));
+  }
+}
+
 function renderLogs(logs: LogEntry[], resetScroll = false) {
   const view = $<HTMLDivElement>("#log-view");
   view.innerHTML = "";
@@ -1599,17 +1939,20 @@ function renderLogs(logs: LogEntry[], resetScroll = false) {
     return;
   }
   for (const log of logs) {
-    const wrap = document.createElement("div");
-    wrap.className = "log-entry";
-    const head = document.createElement("div");
-    head.className = "log-head";
-    const rev = document.createElement("span");
-    rev.className = "log-rev";
-    rev.textContent = "r" + log.revision;
-    const meta = document.createElement("span");
-    meta.className = "log-meta";
-    const when = log.date ? new Date(log.date).toLocaleString("zh-CN") : "";
-    meta.textContent = [log.author, when].filter(Boolean).join(" · ");
+    const { wrap, head } = logEntryEl(log);
+    wrap.classList.add("clickable");
+    wrap.title = "双击查看该版本的 Diff";
+    if (log.revision === logHighlight) wrap.classList.add("active");
+    wrap.addEventListener("click", () => {
+      logHighlight = log.revision;
+      view.querySelectorAll(".log-entry.active").forEach((el) => el.classList.remove("active"));
+      wrap.classList.add("active");
+    });
+    wrap.addEventListener("dblclick", () => {
+      window.getSelection()?.removeAllRanges();
+      const t = logTarget;
+      if (t) void openPathRevisionDiff(t.path, t.relPath, log.revision);
+    });
     const diffBtn = document.createElement("button");
     diffBtn.className = "small log-diff-btn";
     diffBtn.textContent = "查看变更";
@@ -1618,11 +1961,8 @@ function renderLogs(logs: LogEntry[], resetScroll = false) {
       const t = logTarget;
       if (t) void openRevisionChanges(t.path, log.revision);
     });
-    head.append(rev, meta, diffBtn);
-    const msg = document.createElement("div");
-    msg.className = "log-msg";
-    msg.textContent = log.message || "（无提交说明）";
-    wrap.append(head, msg);
+    diffBtn.addEventListener("dblclick", (ev) => ev.stopPropagation());
+    head.append(diffBtn);
     view.appendChild(wrap);
   }
   if (logMoreAvailable) {
@@ -1723,10 +2063,17 @@ $("#btn-delete").addEventListener("click", async () => {
   });
 });
 
+// 「日志」：把当前 tab 中选中的目标（文件或目录，未选中则为整个工作副本）的日志显示到下方日志窗口
 $("#btn-log").addEventListener("click", async () => {
   if (!current) return;
+  const wc = current;
   showLogPane();
-  await runTask("正在读取日志...", loadLog);
+  await runTask("正在读取日志...", async () => {
+    const rst = $("#revision-pane").hidden ? null : activeRevisionTab();
+    if (rst?.activeFile) return loadLog(await revisionItemTarget(rst, rst.activeFile));
+    const entry = activePath ? tree.find((e) => e.path === activePath) : null;
+    return loadLog(entry ? { path: entry.path, relPath: entry.relPath } : { path: wc.path, relPath: "." });
+  });
 });
 
 /* ---------- 提交 ---------- */
@@ -1898,13 +2245,21 @@ async function initDiffWindow() {
   $<HTMLDivElement>("#native-diff").hidden = false;
   const view = $<HTMLDivElement>("#native-diff-content");
   const headerEl = $<HTMLDivElement>("#native-diff-header");
+  let shown = "";
   try {
-    const text = await SVNService.getDiff(id);
-    renderDiffInto(view, text, headerEl);
+    shown = await SVNService.getDiff(id);
+    renderDiffInto(view, shown, headerEl);
   } catch (e) {
     view.innerHTML = `<div class="detail-placeholder">${esc(errorText(e))}</div>`;
     updateDiffNav();
   }
+  // 同一文件再次打开时后端只更新内容并聚焦本窗口，这里在获得焦点时刷新
+  window.addEventListener("focus", async () => {
+    const latest = await SVNService.getDiff(id).catch(() => null);
+    if (latest === null || latest === shown) return;
+    shown = latest;
+    renderDiffInto(view, latest, headerEl);
+  });
   // 同 IDEA：F7 / Shift+F7 跳到下一个/上一个差异；Mac 上额外支持 ⌥↓ / ⌥↑
   document.addEventListener("keydown", (e) => {
     if (e.key === "F7") {

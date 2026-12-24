@@ -356,6 +356,32 @@ textarea { resize: vertical; }
 
 .log-entry { padding: 10px 0; border-bottom: 1px solid var(--border); }
 .log-entry:last-child { border-bottom: none; }
+.log-entry.clickable { cursor: pointer; padding-left: 8px; }
+
+/* 右键菜单 */
+.ctx-menu {
+  position: fixed;
+  z-index: 100;
+  min-width: 160px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+.ctx-menu[hidden] { display: none; }
+.ctx-menu .ctx-item {
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 6px 10px;
+  border-radius: 4px;
+}
+.ctx-menu .ctx-item:hover { background: var(--accent); color: var(--accent-fg); }
+.log-entry.clickable:hover { background: var(--hover); }
+.log-entry.active { background: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: inset 3px 0 0 var(--accent); padding-left: 8px; }
 .log-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 4px; }
 .log-rev { font-weight: 650; color: var(--accent); }
 .log-meta { color: var(--muted); font-size: 12px; }

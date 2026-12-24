@@ -126,8 +126,27 @@ func TestSVNBasics(t *testing.T) {
 		t.Fatalf("DiffRevisionFile modified: %v %q", err, modDiff)
 	}
 
+	ownDiff, err := svc.DiffFile(ctx, filepath.Join(dest, "hello.txt"), "2")
+	if err != nil || !strings.Contains(ownDiff, "+hello world") || strings.Contains(ownDiff, "new.txt") {
+		t.Fatalf("DiffFile: %v %q", err, ownDiff)
+	}
+
 	remotes, err := svc.ListRemote(ctx, repoURL)
 	if err != nil || len(remotes) != 2 {
 		t.Fatalf("ListRemote: %v %+v", err, remotes)
+	}
+
+	// 已删除的文件：按 peg URL 仍能查日志和单版本 diff
+	mustRun(t, "svn", "rm", filepath.Join(dest, "new.txt"))
+	mustRun(t, "svn", "commit", "-m", "drop new", dest)
+	newURL, err := svc.FileURL(ctx, dest, "/new.txt", "2")
+	if err != nil || newURL != repoURL+"/new.txt@2" {
+		t.Fatalf("FileURL: %v %q", err, newURL)
+	}
+	if pegLogs, err := svc.Log(ctx, newURL, 10); err != nil || len(pegLogs) != 1 || pegLogs[0].Revision != "2" {
+		t.Fatalf("Log peg URL: %v %+v", err, pegLogs)
+	}
+	if pegDiff, err := svc.DiffFile(ctx, newURL, "2"); err != nil || !strings.Contains(pegDiff, "+new") {
+		t.Fatalf("DiffFile peg URL: %v %q", err, pegDiff)
 	}
 }

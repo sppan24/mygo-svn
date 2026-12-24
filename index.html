@@ -88,6 +88,9 @@
                 <div id="revision-list" class="status-list"></div>
                 <div id="revision-empty" class="muted empty-small" hidden>该版本没有文件变更</div>
               </div>
+              <div id="filelog-pane" class="tree-pane" hidden>
+                <div id="filelog-list" class="detail-body"></div>
+              </div>
             </section>
 
             <section class="detail-pane">
@@ -179,6 +182,7 @@
       <div class="busy-box"><span class="spinner"></span><span id="busy-text">处理中...</span></div>
     </div>
     <div id="toast" class="toast" hidden></div>
+    <div id="ctx-menu" class="ctx-menu" hidden></div>
 
     <script type="module" src="./src/main.ts"></script>
   </body>

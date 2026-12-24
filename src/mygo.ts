@@ -82,10 +82,17 @@ export const SVNService = {
    * Unversioned files are shown as a new-file diff so they can be previewed too.
    */
   diff: bind<[string], string>("SVNService.Diff", (path: string) => [path]),
+  /** DiffFile returns the change one revision made to a single working-copy file. */
+  diffFile: bind<[string, string], string>("SVNService.DiffFile", (path: string, revision: string) => [path, revision]),
   /** DiffRevision returns all changes made in one revision across the repository. */
   diffRevision: bind<[string, string], string>("SVNService.DiffRevision", (path: string, revision: string) => [path, revision]),
   /** DiffRevisionFile returns the diff of one file in a revision. */
   diffRevisionFile: bind<[string, string, string], string>("SVNService.DiffRevisionFile", (path: string, revision: string, filePath: string) => [path, revision, filePath]),
+  /**
+   * FileURL returns the repository URL of filePath pinned to revision (peg),
+   * so history lookups still work after later renames or deletions.
+   */
+  fileURL: bind<[string, string, string], string>("SVNService.FileURL", (path: string, filePath: string, revision: string) => [path, filePath, revision]),
   /** GetDiff returns the diff content for a native diff window. */
   getDiff: bind<[string], string>("SVNService.GetDiff", (id: string) => [id]),
   /** List returns the saved working copies. */
@@ -98,9 +105,9 @@ export const SVNService = {
   logMore: bind<[string, number, string], LogEntry[]>("SVNService.LogMore", (path: string, limit: number, beforeRevision: string) => [path, limit, beforeRevision]),
   /**
    * OpenDiffWindow opens a native window that displays the given unified diff.
-   * shortcut: diff contents stay in memory until the app exits; clean up if large diffs are opened often.
+   * The same key reuses its open window: the content is replaced and the window is focused.
    */
-  openDiffWindow: bind<[string, string], void>("SVNService.OpenDiffWindow", (title: string, text: string) => [title, text]),
+  openDiffWindow: bind<[string, string, string], void>("SVNService.OpenDiffWindow", (key: string, title: string, text: string) => [key, title, text]),
   /** OpenDirectory asks the user for a directory and returns its path ("" if canceled). */
   openDirectory: bind<[string], string>("SVNService.OpenDirectory", (title: string) => [title]),
   /** OpenWorkingCopy asks for a local directory and adds it as a working copy. */

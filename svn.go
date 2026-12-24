@@ -73,6 +73,13 @@ type SVNService struct {
 	file     string
 	diffs    map[string]string
 	nextDiff int
+	diffWins map[string]diffWindow
+}
+
+// diffWindow 记录某个 key 对应的已打开 Diff 窗口，用于重复打开时复用
+type diffWindow struct {
+	win *mygo.Window
+	id  string
 }
 
 // NewSVNService loads the saved working copy list.
@@ -284,8 +291,8 @@ func (s *SVNService) Refresh(ctx context.Context) []WorkingCopy {
 }
 
 // OpenDiffWindow opens a native window that displays the given unified diff.
-// shortcut: diff contents stay in memory until the app exits; clean up if large diffs are opened often.
-func (s *SVNService) OpenDiffWindow(title string, text string) error {
+// The same key reuses its open window: the content is replaced and the window is focused.
+func (s *SVNService) OpenDiffWindow(key string, title string, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("没有可显示的差异内容")
 	}
@@ -293,11 +300,25 @@ func (s *SVNService) OpenDiffWindow(title string, text string) error {
 	if s.diffs == nil {
 		s.diffs = map[string]string{}
 	}
+	if s.diffWins == nil {
+		s.diffWins = map[string]diffWindow{}
+	}
+	if dw, ok := s.diffWins[key]; ok && !dw.win.IsDestroyed() {
+		s.diffs[dw.id] = text
+		s.mu.Unlock()
+		// 窗口获得焦点时前端会重新读取内容
+		if dw.win.IsMinimized() {
+			dw.win.Restore()
+		}
+		dw.win.Show()
+		dw.win.Focus()
+		return nil
+	}
 	s.nextDiff++
 	id := fmt.Sprintf("d%d", s.nextDiff)
 	s.diffs[id] = text
 	s.mu.Unlock()
-	mygo.NewWindow(mygo.WindowOptions{
+	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           title,
 		Width:           1100,
 		Height:          760,
@@ -306,6 +327,17 @@ func (s *SVNService) OpenDiffWindow(title string, text string) error {
 		BackgroundColor: "#1e1e1e",
 		StateKey:        "diff",
 		URL:             "/?diff=" + id,
+	})
+	s.mu.Lock()
+	s.diffWins[key] = diffWindow{win: win, id: id}
+	s.mu.Unlock()
+	win.OnClosed(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.diffs, id)
+		if s.diffWins[key].id == id {
+			delete(s.diffWins, key)
+		}
 	})
 	return nil
 }
@@ -667,17 +699,38 @@ func (s *SVNService) DiffRevisionFile(ctx context.Context, path string, revision
 	if revision == "" || filePath == "" {
 		return "", errors.New("缺少版本号或文件路径")
 	}
-	root := repoRootURL(ctx, path)
-	if root == "" {
-		return "", errors.New("无法确定仓库根地址")
+	target, err := s.FileURL(ctx, path, filePath, revision)
+	if err != nil {
+		return "", err
 	}
-	// 带 peg 版本，确保历史路径（如改名、复制来源）定位到该版本
-	target := root + "/" + strings.TrimLeft(filePath, "/") + "@" + revision
 	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", target)
 	if err == nil && strings.TrimSpace(out) == "" {
 		out = "该文件在此版本没有文本差异"
 	}
 	return out, err
+}
+
+// DiffFile returns the change one revision made to a single working-copy file.
+func (s *SVNService) DiffFile(ctx context.Context, path string, revision string) (string, error) {
+	revision = strings.TrimSpace(revision)
+	if revision == "" {
+		return "", errors.New("缺少版本号")
+	}
+	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", logTargetURL(ctx, path))
+	if err == nil && strings.TrimSpace(out) == "" {
+		out = "该文件在此版本没有文本差异"
+	}
+	return out, err
+}
+
+// FileURL returns the repository URL of filePath pinned to revision (peg),
+// so history lookups still work after later renames or deletions.
+func (s *SVNService) FileURL(ctx context.Context, path string, filePath string, revision string) (string, error) {
+	root := repoRootURL(ctx, path)
+	if root == "" {
+		return "", errors.New("无法确定仓库根地址")
+	}
+	return root + "/" + strings.TrimLeft(strings.TrimSpace(filePath), "/") + "@" + strings.TrimSpace(revision), nil
 }
 
 type logXML struct {
@@ -690,6 +743,10 @@ type logXML struct {
 }
 
 func logTargetURL(ctx context.Context, path string) string {
+	// 已经是仓库 URL（可能带 peg 版本）时原样使用，避免 svn info 丢掉 peg
+	if strings.Contains(path, "://") {
+		return path
+	}
 	// 工作副本目录的 BASE 版本可能落后于仓库，优先按对应的仓库 URL 查询历史。
 	if u, err := runSvn(ctx, "info", "--show-item", "url", "--", path); err == nil && strings.TrimSpace(u) != "" {
 		return strings.TrimSpace(u)
