@@ -251,13 +251,14 @@ async function loadStatus() {
   const root = current.path;
   const items = await SVNService.tree(root);
   if (!current || current.path !== root) return;
-  // 不展示未纳入版本控制的文件及其所在目录
+  // 未纳入版本控制的目录下的条目也标记为未跟踪
   const unversionedDirs = items.filter((e) => e.isDir && e.status === "unversioned").map((e) => e.relPath);
-  const isUnversioned = (e: TreeEntry) => {
-    if (e.status === "unversioned") return true;
-    return unversionedDirs.some((d) => e.relPath === d || e.relPath.startsWith(d + "/"));
-  };
-  tree = items.filter((e) => !isUnversioned(e));
+  tree = items.map((e) => {
+    if (e.status === "normal" && unversionedDirs.some((d) => e.relPath === d || e.relPath.startsWith(d + "/"))) {
+      return { ...e, status: "unversioned" };
+    }
+    return e;
+  });
   // 所有目录都存在后才初始化默认折叠状态
   // 新出现的目录默认收起，只展示第一层
   for (const e of tree) {
@@ -288,7 +289,7 @@ interface TreeNode {
 function changeEntries(): TreeEntry[] {
   const needed = new Set<string>();
   for (const e of tree) {
-    if (e.status === "normal") continue;
+    if (e.status === "normal" || e.status === "unversioned") continue;
     needed.add(e.relPath);
     let rel = e.relPath;
     for (let idx = rel.lastIndexOf("/"); idx >= 0; idx = rel.lastIndexOf("/")) {
@@ -471,7 +472,7 @@ document.querySelectorAll<HTMLButtonElement>(".pane-tab").forEach((btn) => {
 
 function flatChanges(): TreeEntry[] {
   return tree
-    .filter((e) => e.status !== "normal")
+    .filter((e) => e.status !== "normal" && e.status !== "unversioned")
     .sort((a, b) => a.relPath.localeCompare(b.relPath, "zh-CN"));
 }
 
@@ -519,7 +520,7 @@ function renderTrees() {
     changesView === "flat",
     changesView === "flat" ? null : root,
   );
-  const changedCount = tree.filter((e) => e.status !== "normal").length;
+  const changedCount = tree.filter((e) => e.status !== "normal" && e.status !== "unversioned").length;
   $("#changes-count").textContent = changedCount > 0 ? String(changedCount) : "";
   updateCheckAll();
 }
@@ -549,6 +550,7 @@ function selectedEntries(): TreeEntry[] {
 
 function updateButtons() {
   const sel = selectedEntries();
+  $("#btn-add").disabled = busy || !sel.some((e) => e.status === "unversioned");
   $("#btn-revert").disabled = busy || !sel.some(versioned);
   $("#btn-delete").disabled = busy || sel.length === 0;
   $("#btn-commit").disabled = busy || !sel.some(committable);
@@ -1224,6 +1226,16 @@ $("#btn-cleanup").addEventListener("click", async () => {
   await runTask("清理中...", async () => {
     const out = await SVNService.cleanup(root);
     toast(out ? "清理完成" : "清理完成");
+  });
+});
+
+$("#btn-add").addEventListener("click", async () => {
+  const paths = selectedEntries().filter((e) => e.status === "unversioned").map((e) => e.path);
+  if (paths.length === 0) return toast("请勾选状态为“未跟踪”的文件", true);
+  await runTask("正在添加...", async () => {
+    await SVNService.addPaths(paths);
+    await loadStatus();
+    toast(`已添加 ${paths.length} 个文件`);
   });
 });
 
