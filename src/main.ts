@@ -1209,15 +1209,18 @@ $("#btn-refresh").addEventListener("click", async () => {
 $("#btn-update").addEventListener("click", async () => {
   if (!current) return;
   const root = current.path;
-  await runTask("正在更新...", async () => {
-    const out = await SVNService.update(root);
+  const out = await runTask("正在更新...", async () => {
+    const res = await SVNService.update(root);
     wcs = await SVNService.refresh();
     current = wcs.find((w) => w.path === root) || current;
     renderSidebar();
     renderWorkspace();
     await loadStatus();
-    await showMessage("更新完成", out || "更新完成");
+    return res;
   });
+  if (out !== undefined) {
+    await showMessage("更新完成", out || "更新完成");
+  }
 });
 
 $("#btn-cleanup").addEventListener("click", async () => {
