@@ -12,6 +12,10 @@ export default defineConfig({
   frontendDist: "dist",
   bindings: "src/mygo.ts",
   out: "build",
+  updates: {
+    publicKey: "x4C2MNcjuyc7jsDkBZri9CwxTylGTP6qOobvFAG7KzQ=",
+    github: "sppan24/mygo-svn",
+  },
   // Phones: `mygo dev -platform ios` and `-platform android` run the app on a
   // simulator, an emulator or a device (`mygo devices` lists them, and
   // `mygo doctor` tells what is missing). What devices and stores need:

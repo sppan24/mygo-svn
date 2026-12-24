@@ -64,10 +64,27 @@ jobs:
           go test ./...
           bun run typecheck
 
+      # 自动更新的 release notes 取自 CHANGELOG.md 中对应版本的段落
+      - name: Ensure changelog section
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f CHANGELOG.md ] || ! grep -Eq "^## \[?${VERSION//./\.}(\]| |$)" CHANGELOG.md; then
+            {
+              printf '# Changelog\n\n## %s\n\n- Changes in %s.\n' "$VERSION" "$VERSION"
+              if [ -f CHANGELOG.md ]; then tail -n +2 CHANGELOG.md; fi
+            } > CHANGELOG.tmp
+            mv CHANGELOG.tmp CHANGELOG.md
+          fi
+
       - name: Build and package
         env:
           VERSION: ${{ inputs.version }}
           ARCHES: ${{ inputs.arches }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/out"
@@ -84,6 +101,10 @@ jobs:
             DMG="$(ls -t build/darwin-$ARCH/*.dmg | head -1)"
             cp "$DMG" "$OUT/$APP_NAME-darwin-$ARCH.dmg"
             ditto -c -k --keepParent "$APP" "$OUT/$APP_NAME-darwin-$ARCH.zip"
+            shopt -s nullglob
+            for f in build/darwin-$ARCH/*.tar.gz build/darwin-$ARCH/*.delta build/darwin-$ARCH/update-*.json; do
+              cp "$f" "$OUT/"
+            done
             echo "::endgroup::"
           done
           ls -la "$OUT"
@@ -95,6 +116,9 @@ jobs:
           path: |
             ${{ runner.temp }}/out/MygoSVN-darwin-arm64.dmg
             ${{ runner.temp }}/out/MygoSVN-darwin-arm64.zip
+            ${{ runner.temp }}/out/*.tar.gz
+            ${{ runner.temp }}/out/*.delta
+            ${{ runner.temp }}/out/update-darwin-arm64.json
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 
@@ -105,5 +129,8 @@ jobs:
           path: |
             ${{ runner.temp }}/out/MygoSVN-darwin-amd64.dmg
             ${{ runner.temp }}/out/MygoSVN-darwin-amd64.zip
+            ${{ runner.temp }}/out/*.tar.gz
+            ${{ runner.temp }}/out/*.delta
+            ${{ runner.temp }}/out/update-darwin-amd64.json
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}

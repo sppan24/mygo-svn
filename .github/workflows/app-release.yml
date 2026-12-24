@@ -48,12 +48,13 @@ jobs:
           VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
+          CFG_VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.config.ts | head -1)"
           if [ -n "${VERSION_INPUT:-}" ]; then
             VERSION="${VERSION_INPUT#v}"
           else
             LATEST="$(git tag --list 'v*' --sort=-v:refname | head -1 || true)"
             if [ -z "$LATEST" ]; then
-              VERSION="0.0.1"
+              VERSION="${CFG_VERSION:-0.1.0}"
             else
               core="${LATEST#v}"
               IFS=. read -r maj min pat <<< "$core"
@@ -62,6 +63,10 @@ jobs:
                 exit 1
               fi
               VERSION="${maj}.${min}.$((pat + 1))"
+              # 配置里声明的版本高于自动递增结果时以配置为准
+              if [ -n "$CFG_VERSION" ] && [ "$(printf '%s\n%s\n' "$VERSION" "$CFG_VERSION" | sort -V | tail -1)" = "$CFG_VERSION" ]; then
+                VERSION="$CFG_VERSION"
+              fi
             fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -72,6 +77,7 @@ jobs:
     name: test & build dmg
     needs: prep
     uses: ./.github/workflows/app-build-macos.yml
+    secrets: inherit
     with:
       version: ${{ needs.prep.outputs.version }}
       test: true
@@ -110,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          shasum -a 256 *.dmg *.zip > SHA256SUMS
+          shasum -a 256 *.dmg *.zip *.tar.gz update-*.json > SHA256SUMS
           cat SHA256SUMS
           ls -la
 
