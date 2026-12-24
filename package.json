@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "highlight.js": "^11.13.0",
     "mygo-runtime": "^0.11.1"
   },
   "devDependencies": {

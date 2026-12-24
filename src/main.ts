@@ -1,6 +1,10 @@
+import hljs from "highlight.js";
 import { SVNService, type WorkingCopy, type TreeEntry, type LogEntry, type RemoteEntry, type RevisionFile } from "./mygo";
 
 const $ = <T extends HTMLElement = any>(sel: string) => document.querySelector<T>(sel)!;
+
+// 禁用页面右键菜单（主窗口与 Diff 窗口共用）
+document.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
 const STATUS_LABELS: Record<string, string> = {
   modified: "修改",
@@ -196,14 +200,12 @@ async function selectWorkingCopy(wc: WorkingCopy) {
   activePath = null;
   logVisible = false;
   currentLogs = [];
-  revisionContext = null;
-  revisionListSeq++;
-  activeRevisionFile = null;
-  revisionFiles = [];
-  revisionCollapsed = new Set<string>();
-  revisionSeenDirs = new Set<string>();
-  $("#pane-tab-revision").hidden = true;
-  $<HTMLDivElement>("#revision-list").innerHTML = "";
+  for (const t of revisionTabs) t.btn.remove();
+  revisionTabs = [];
+  activeRevisionKey = null;
+  revisionLoadSeq++;
+  $("#revision-list").innerHTML = "";
+  $("#revision-empty").hidden = true;
   switchTreeTab("files");
   renderSidebar();
   renderWorkspace();
@@ -458,15 +460,22 @@ function renderTreeInto(
 type PaneTab = "files" | "changes" | "revision";
 
 function switchTreeTab(tab: PaneTab) {
-  document.querySelectorAll<HTMLButtonElement>(".pane-tab").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".pane-tab[data-tree-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.treeTab === tab);
   });
   $("#files-pane").hidden = tab !== "files";
   $("#changes-pane").hidden = tab !== "changes";
   $("#revision-pane").hidden = tab !== "revision";
+  for (const t of revisionTabs) {
+    t.btn.classList.toggle("active", tab === "revision" && t.key === activeRevisionKey);
+  }
+  if (tab === "revision") {
+    syncRevisionViewButtons();
+    renderRevisionList();
+  }
 }
 
-document.querySelectorAll<HTMLButtonElement>(".pane-tab").forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>(".pane-tab[data-tree-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTreeTab(btn.dataset.treeTab as PaneTab));
 });
 
@@ -488,10 +497,10 @@ document.querySelectorAll<HTMLButtonElement>(".view-btn[data-view]").forEach((bt
 
 document.querySelectorAll<HTMLButtonElement>(".view-btn[data-rev-view]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    revisionView = btn.dataset.revView === "tree" ? "tree" : "flat";
-    document.querySelectorAll<HTMLButtonElement>(".view-btn[data-rev-view]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.revView === revisionView);
-    });
+    const st = activeRevisionTab();
+    if (!st) return;
+    st.view = btn.dataset.revView === "tree" ? "tree" : "flat";
+    syncRevisionViewButtons();
     renderRevisionList();
   });
 });
@@ -562,27 +571,349 @@ function updateButtons() {
 }
 
 /* ---------- Diff 窗口与日志 ---------- */
+type DiffKind = "add" | "del" | "mod";
+let diffBlocks: { first: HTMLElement; last: HTMLElement; kind: string }[] = [];
+let diffJumpIndex = -1;
+
+const LANG_BY_EXT: Record<string, string> = {
+  java: "java",
+  xml: "xml",
+  html: "xml",
+  js: "javascript",
+  mjs: "javascript",
+  jsx: "javascript",
+  ts: "typescript",
+  tsx: "typescript",
+  go: "go",
+  json: "json",
+  css: "css",
+  scss: "scss",
+  py: "python",
+  md: "markdown",
+  sql: "sql",
+  sh: "bash",
+  bash: "bash",
+  yml: "yaml",
+  yaml: "yaml",
+  properties: "properties",
+  kt: "kotlin",
+  kotlin: "kotlin",
+};
+
+function detectDiffLanguage(text: string): string {
+  const m = /^Index: (.+)$/m.exec(text);
+  const path = m?.[1]?.trim() ?? "";
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return "";
+  return LANG_BY_EXT[path.slice(dot + 1).toLowerCase()] ?? "";
+}
+
+// 把 highlight.js 的整段 HTML 按行切分，并保持跨行 span 的闭合
+function splitHighlightedLines(html: string): string[] {
+  const lines: string[] = [];
+  const stack: string[] = [];
+  let cur = "";
+  let i = 0;
+  while (i < html.length) {
+    if (html.startsWith("<span", i)) {
+      const end = html.indexOf(">", i);
+      if (end < 0) {
+        cur += html.slice(i);
+        break;
+      }
+      const tag = html.slice(i, end + 1);
+      const m = /class="([^"]*)"/.exec(tag);
+      stack.push(m?.[1] ?? "");
+      cur += tag;
+      i = end + 1;
+    } else if (html.startsWith("</span>", i)) {
+      stack.pop();
+      cur += "</span>";
+      i += 7;
+    } else if (html[i] === "\n") {
+      for (let k = stack.length - 1; k >= 0; k--) cur += "</span>";
+      lines.push(cur);
+      cur = stack.map((c) => `<span class="${c}">`).join("");
+      i++;
+    } else {
+      let next = html.length;
+      const lt = html.indexOf("<", i);
+      const nl = html.indexOf("\n", i);
+      if (lt >= 0) next = Math.min(next, lt);
+      if (nl >= 0) next = Math.min(next, nl);
+      cur += html.slice(i, next);
+      i = next;
+    }
+  }
+  lines.push(cur);
+  return lines;
+}
+
+function highlightCodeLines(code: string, language: string): string[] | null {
+  if (!language || !hljs.getLanguage(language)) return null;
+  try {
+    const html = hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    return splitHighlightedLines(html);
+  } catch {
+    return null;
+  }
+}
+
+type WordMark = [start: number, end: number, kind: DiffKind];
+
+// 仿 IDEA ByWord：对整个修改块按词做 LCS，得出两侧每行的词级改动（新增/删除/修改）
+// inner=false 表示两侧没有共同的词，此时按整行着色即可
+// shortcut: 词数乘积超过 2e6 时放弃词级对比，只按整行着色；遇到超大改动块再换 Myers 算法
+function wordFragments(oldLines: string[], newLines: string[]): { inner: boolean; old: WordMark[][]; new: WordMark[][] } | null {
+  type Tok = { t: string; line: number; start: number; ws: boolean };
+  const tokenize = (lines: string[]) => {
+    const toks: Tok[] = [];
+    lines.forEach((l, line) => {
+      for (const m of l.matchAll(/[\p{L}\p{N}_]+|\s+|[^]/gu)) {
+        toks.push({ t: m[0], line, start: m.index ?? 0, ws: /^\s/.test(m[0]) });
+      }
+    });
+    return toks;
+  };
+  const a = tokenize(oldLines);
+  const b = tokenize(newLines);
+  const n = a.length;
+  const m = b.length;
+  if (n * m > 2_000_000) return null;
+  const w = m + 1;
+  const dp = new Uint32Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * w + j] = a[i]!.t === b[j]!.t ? dp[(i + 1) * w + j + 1]! + 1 : Math.max(dp[(i + 1) * w + j]!, dp[i * w + j + 1]!);
+    }
+  }
+  const old: WordMark[][] = oldLines.map(() => []);
+  const neu: WordMark[][] = newLines.map(() => []);
+  // 未匹配的连续词按行收成一个区间，去掉首尾空白
+  const toRanges = (toks: Tok[], out: WordMark[][], kind: DiffKind) => {
+    const byLine = new Map<number, Tok[]>();
+    for (const t of toks) if (!t.ws) byLine.set(t.line, [...(byLine.get(t.line) ?? []), t]);
+    for (const [line, ts] of byLine) {
+      const first = ts[0]!;
+      const last = ts[ts.length - 1]!;
+      out[line]!.push([first.start, last.start + last.t.length, kind]);
+    }
+  };
+  let ga: Tok[] = [];
+  let gb: Tok[] = [];
+  let inner = false;
+  const flush = () => {
+    const sa = ga.some((t) => !t.ws);
+    const sb = gb.some((t) => !t.ws);
+    if (sa || sb) {
+      const kind: DiffKind = !sa ? "add" : !sb ? "del" : "mod";
+      toRanges(ga, old, kind);
+      toRanges(gb, neu, kind);
+    }
+    ga = [];
+    gb = [];
+  };
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i]!.t === b[j]!.t) {
+      flush();
+      if (!a[i]!.ws) inner = true;
+      i++;
+      j++;
+    } else if (j >= m || (i < n && dp[(i + 1) * w + j]! >= dp[i * w + j + 1]!)) {
+      ga.push(a[i++]!);
+    } else {
+      gb.push(b[j++]!);
+    }
+  }
+  flush();
+  return { inner, old, new: neu };
+}
+
+// 在已高亮的代码元素里，把字符区间 [start, end) 包进 .diff-word
+function markRange(el: HTMLElement, start: number, end: number, kind: DiffKind) {
+  if (end <= start) return;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  let pos = 0;
+  for (const node of nodes) {
+    const len = node.data.length;
+    const s = Math.max(start, pos);
+    const e = Math.min(end, pos + len);
+    if (s < e) {
+      const mid = node.splitText(s - pos);
+      mid.splitText(e - s);
+      const mark = document.createElement("span");
+      mark.className = "diff-word " + kind;
+      mid.replaceWith(mark);
+      mark.appendChild(mid);
+    }
+    pos += len;
+  }
+}
+
 function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElement) {
   view.innerHTML = "";
   view.classList.add("diff-split");
-  const frag = document.createDocumentFragment();
-  const lines = text.split("\n");
 
-  type DiffLine = { text: string; num: number };
-  type Side = { text: string; num: number; cls: string };
-  let dels: DiffLine[] = [];
-  let adds: DiffLine[] = [];
-  let oldNo = 0;
-  let newNo = 0;
-  let inHunk = false;
-  let seenContent = false;
-  const headerLines: string[] = [];
-
-  const pushMeta = (line: string) => {
-    if (!seenContent) headerLines.push(line);
-    else fullRow(line, "meta");
+  type DiffLineRow = {
+    num: number;
+    text: string;
+    cls: "ctx" | "del" | "add";
+    hi?: number;
+    kind?: DiffKind;
+    inner?: boolean;
+    marks?: WordMark[];
+  };
+  type DiffExtra = { text: string; cls: string };
+  type AlignedRow = { left: DiffLineRow | null; right: DiffLineRow | null };
+  type DiffSection = {
+    headers: string[];
+    rows: AlignedRow[];
+    oldRows: DiffLineRow[];
+    newRows: DiffLineRow[];
+    extra: DiffExtra[];
   };
 
+  const lines = text.split("\n");
+  const headerLines: string[] = [];
+  const sections: DiffSection[] = [];
+  const pending: string[] = [];
+  let curSection: DiffSection | null = null;
+  let anyContentSeen = false;
+  let inHunk = false;
+  let inProperty = false;
+  let oldNo = 0;
+  let newNo = 0;
+  let pendingDels: DiffLineRow[] = [];
+  let pendingAdds: DiffLineRow[] = [];
+
+  const flushChange = (sec: DiffSection | null) => {
+    if (sec && (pendingDels.length > 0 || pendingAdds.length > 0)) {
+      // 同 IDEA：只有删除为灰、只有新增为绿、两侧都有为蓝（修改）
+      const kind: DiffKind = pendingDels.length === 0 ? "add" : pendingAdds.length === 0 ? "del" : "mod";
+      const frags =
+        kind === "mod" ? wordFragments(pendingDels.map((r) => r.text), pendingAdds.map((r) => r.text)) : null;
+      const inner = frags?.inner ?? false;
+      pendingDels.forEach((r, i) => Object.assign(r, { kind, inner, marks: inner ? frags?.old[i] : undefined }));
+      pendingAdds.forEach((r, i) => Object.assign(r, { kind, inner, marks: inner ? frags?.new[i] : undefined }));
+      const n = Math.max(pendingDels.length, pendingAdds.length);
+      for (let i = 0; i < n; i++) {
+        sec.rows.push({ left: pendingDels[i] ?? null, right: pendingAdds[i] ?? null });
+      }
+    }
+    pendingDels = [];
+    pendingAdds = [];
+  };
+  const startContent = () => {
+    if (curSection) return curSection;
+    curSection = { headers: [], rows: [], oldRows: [], newRows: [], extra: [] };
+    sections.push(curSection);
+    if (!anyContentSeen) headerLines.push(...pending);
+    else curSection.headers.push(...pending);
+    pending.length = 0;
+    return curSection;
+  };
+  const beginNewSection = () => {
+    if (curSection && (curSection.rows.length > 0 || curSection.extra.length > 0)) {
+      flushChange(curSection);
+      curSection = null;
+    }
+    inHunk = false;
+    inProperty = false;
+  };
+  const pushHeaderLine = (line: string) => {
+    beginNewSection();
+    pending.push(line);
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("Index: ")) {
+      pushHeaderLine(line);
+      continue;
+    }
+    if (!inHunk && line.startsWith("====")) {
+      pushHeaderLine(line);
+      continue;
+    }
+    if (!inHunk && (line.startsWith("--- ") || line.startsWith("+++ "))) {
+      pushHeaderLine(line);
+      continue;
+    }
+    if (line.startsWith("Property changes on:")) {
+      beginNewSection();
+      const sec = startContent();
+      inProperty = true;
+      anyContentSeen = true;
+      sec.extra.push({ text: line, cls: "meta" });
+      continue;
+    }
+    if (inProperty) {
+      startContent().extra.push({ text: line, cls: "hunk" });
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      flushChange(curSection);
+      startContent();
+      inHunk = true;
+      anyContentSeen = true;
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (m) {
+        oldNo = Number(m[1]);
+        newNo = Number(m[2]);
+      }
+      continue;
+    }
+    if (line.startsWith("-")) {
+      const sec = startContent();
+      anyContentSeen = true;
+      const row: DiffLineRow = { num: oldNo++, text: line.slice(1), cls: "del" };
+      row.hi = sec.oldRows.length;
+      sec.oldRows.push(row);
+      pendingDels.push(row);
+      continue;
+    }
+    if (line.startsWith("+")) {
+      const sec = startContent();
+      anyContentSeen = true;
+      const row: DiffLineRow = { num: newNo++, text: line.slice(1), cls: "add" };
+      row.hi = sec.newRows.length;
+      sec.newRows.push(row);
+      pendingAdds.push(row);
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      flushChange(curSection);
+      const sec = startContent();
+      anyContentSeen = true;
+      const content = line.slice(1);
+      const left: DiffLineRow = { num: oldNo++, text: content, cls: "ctx" };
+      left.hi = sec.oldRows.length;
+      sec.oldRows.push(left);
+      const right: DiffLineRow = { num: newNo++, text: content, cls: "ctx" };
+      right.hi = sec.newRows.length;
+      sec.newRows.push(right);
+      sec.rows.push({ left, right });
+      continue;
+    }
+    if (line.startsWith("\\")) {
+      flushChange(curSection);
+      startContent().extra.push({ text: line, cls: "meta" });
+      continue;
+    }
+    if (line !== "") {
+      flushChange(curSection);
+      const sec = startContent();
+      anyContentSeen = true;
+      sec.extra.push({ text: line, cls: "" });
+    }
+  }
+  if (curSection) flushChange(curSection);
+  if (pending.length > 0) headerLines.push(...pending);
+
+  const frag = document.createDocumentFragment();
   const fullRow = (line: string, cls: string) => {
     const div = document.createElement("div");
     div.className = "diff-split-full " + cls;
@@ -590,110 +921,95 @@ function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElemen
     frag.appendChild(div);
   };
 
-  const sideRow = (left: Side | null, right: Side | null) => {
-    const row = document.createElement("div");
-    row.className = "diff-split-row";
-    const makeSide = (side: "left" | "right", data: Side | null) => {
-      const cell = document.createElement("div");
-      cell.className = `diff-side ${side} ${data ? data.cls : "empty"}`;
-      const ln = document.createElement("span");
-      ln.className = "diff-ln";
-      ln.textContent = data ? String(data.num) : "";
-      const code = document.createElement("span");
-      code.className = "diff-code";
-      code.textContent = data ? data.text : "";
-      cell.append(ln, code);
-      return cell;
-    };
-    row.append(makeSide("left", left), makeSide("right", right));
-    frag.appendChild(row);
-  };
+  const FOLD_CONTEXT = 4; // 同 IDEA 默认：折叠时改动上下各保留 4 行
+  const language = detectDiffLanguage(text);
+  for (const sec of sections) {
+    for (const h of sec.headers) fullRow(h, "meta");
+    if (sec.rows.length > 0) {
+      const oldHtml = highlightCodeLines(sec.oldRows.map((r) => r.text).join("\n"), language);
+      const newHtml = highlightCodeLines(sec.newRows.map((r) => r.text).join("\n"), language);
+      const listEl = document.createElement("div");
+      listEl.className = "diff-aligned";
 
-  const flush = () => {
-    const n = Math.max(dels.length, adds.length);
-    for (let i = 0; i < n; i++) {
-      const dl = dels[i];
-      const ad = adds[i];
-      const left = dl ? { text: dl.text, num: dl.num, cls: "del" } : null;
-      const right = ad ? { text: ad.text, num: ad.num, cls: "add" } : null;
-      sideRow(left, right);
-    }
-    dels = [];
-    adds = [];
-  };
-
-  let inProperty = false;
-  for (const line of lines) {
-    if (line.startsWith("Index: ")) {
-      flush();
-      inHunk = false;
-      inProperty = false;
-      pushMeta(line);
-      continue;
-    }
-    if (!inHunk && line.startsWith("====")) {
-      flush();
-      pushMeta(line);
-      continue;
-    }
-    if (!inHunk && (line.startsWith("--- ") || line.startsWith("+++ "))) {
-      flush();
-      pushMeta(line);
-      continue;
-    }
-    if (line.startsWith("Property changes on:")) {
-      flush();
-      inHunk = false;
-      inProperty = true;
-      seenContent = true;
-      fullRow(line, "meta");
-      continue;
-    }
-    if (inProperty) {
-      fullRow(line, "hunk");
-      continue;
-    }
-    if (line.startsWith("@@")) {
-      flush();
-      inHunk = true;
-      seenContent = true;
-      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (m) {
-        oldNo = Number(m[1]);
-        newNo = Number(m[2]);
+      // 连续未改动的行折叠，起始下标 -> 结束下标（不含）
+      const isCtx = (row: AlignedRow) => !row.left?.kind && !row.right?.kind;
+      const foldEnd = new Map<number, number>();
+      if (!sec.rows.every(isCtx)) {
+        for (let s = 0; s < sec.rows.length; ) {
+          if (!isCtx(sec.rows[s]!)) {
+            s++;
+            continue;
+          }
+          let e = s;
+          while (e < sec.rows.length && isCtx(sec.rows[e]!)) e++;
+          const from = s === 0 ? 0 : s + FOLD_CONTEXT;
+          const to = e === sec.rows.length ? e : e - FOLD_CONTEXT;
+          if (to - from >= 3) foldEnd.set(from, to);
+          s = e;
+        }
       }
-      fullRow(line, "hunk");
-      continue;
+
+      const makeCell = (side: "left" | "right", r: DiffLineRow | null, html?: string) => {
+        const cell = document.createElement("div");
+        cell.className = "diff-cell " + side;
+        if (!r) cell.classList.add("filler");
+        else if (r.kind) {
+          cell.classList.add(r.kind);
+          if (r.inner) cell.classList.add("inner");
+        }
+        const code = document.createElement("span");
+        code.className = "diff-code";
+        const ln = document.createElement("span");
+        ln.className = "diff-ln";
+        if (r) {
+          ln.textContent = String(r.num);
+          if (html !== undefined) code.innerHTML = html;
+          else code.textContent = r.text;
+          for (const [s, e, k] of r.marks ?? []) markRange(code, s, e, k);
+        }
+        if (side === "left") cell.append(code, ln);
+        else cell.append(ln, code);
+        return cell;
+      };
+
+      let target: HTMLElement = listEl;
+      let bodyEnd = -1;
+      sec.rows.forEach((row, idx) => {
+        const end = foldEnd.get(idx);
+        if (end !== undefined) {
+          const foldEl = document.createElement("div");
+          foldEl.className = "diff-fold";
+          foldEl.textContent = `⋯ ${end - idx} 行未更改，点击展开`;
+          const body = document.createElement("div");
+          body.hidden = true;
+          foldEl.addEventListener("click", () => {
+            body.replaceWith(...Array.from(body.children));
+            foldEl.remove();
+            drawDiffOverview();
+          });
+          listEl.append(foldEl, body);
+          target = body;
+          bodyEnd = end;
+        }
+        const rowEl = document.createElement("div");
+        rowEl.className = "diff-aligned-row";
+        const kind = row.left?.kind ?? row.right?.kind;
+        if (kind) rowEl.dataset.kind = kind;
+        const leftHtml = row.left ? oldHtml?.[row.left.hi ?? -1] : undefined;
+        const rightHtml = row.right ? newHtml?.[row.right.hi ?? -1] : undefined;
+        rowEl.append(makeCell("left", row.left, leftHtml), makeCell("right", row.right, rightHtml));
+        rowEl.addEventListener("click", () => {
+          view.querySelectorAll(".diff-aligned-row.current").forEach((r) => r.classList.remove("current"));
+          rowEl.classList.add("current");
+        });
+        target.appendChild(rowEl);
+        if (idx + 1 === bodyEnd) target = listEl;
+      });
+      frag.appendChild(listEl);
     }
-    if (line.startsWith("-")) {
-      seenContent = true;
-      dels.push({ text: line.slice(1), num: oldNo++ });
-      continue;
-    }
-    if (line.startsWith("+")) {
-      seenContent = true;
-      adds.push({ text: line.slice(1), num: newNo++ });
-      continue;
-    }
-    if (line.startsWith(" ")) {
-      flush();
-      seenContent = true;
-      const content = line.slice(1);
-      sideRow({ text: content, num: oldNo++, cls: "ctx" }, { text: content, num: newNo++, cls: "ctx" });
-      continue;
-    }
-    if (line.startsWith("\\")) {
-      flush();
-      fullRow(line, "meta");
-      continue;
-    }
-    if (line !== "") {
-      flush();
-      seenContent = true;
-      fullRow(line, "");
-    }
+    for (const ex of sec.extra) fullRow(ex.text, ex.cls);
   }
-  flush();
+
   if (headerLines.length > 0) {
     headerEl.textContent = headerLines.join("\n");
     headerEl.hidden = false;
@@ -703,7 +1019,74 @@ function renderDiffInto(view: HTMLElement, text: string, headerEl: HTMLDivElemen
   }
   view.appendChild(frag);
   view.scrollTop = 0;
+
+  // 连续改动行合并为一个差异块，用于跳转与滚动条标记
+  diffBlocks = [];
+  let prevKind = "";
+  for (const row of view.querySelectorAll<HTMLElement>(".diff-aligned-row")) {
+    const kind = row.dataset.kind ?? "";
+    const last = diffBlocks[diffBlocks.length - 1];
+    if (kind && kind === prevKind && last) last.last = row;
+    else if (kind) diffBlocks.push({ first: row, last: row, kind });
+    prevKind = kind;
+  }
+  diffJumpIndex = -1;
+  updateDiffNav();
+  drawDiffOverview();
 }
+
+// 仿 IDEA 滚动条标记：按差异块在内容中的位置画到右侧窄条上，点击跳转
+function drawDiffOverview() {
+  const ov = $<HTMLDivElement>("#native-diff-overview");
+  const view = $<HTMLDivElement>("#native-diff-content");
+  if (!ov || !view) return;
+  ov.innerHTML = "";
+  const vr = view.getBoundingClientRect();
+  ov.style.top = `${vr.top}px`;
+  ov.style.height = `${vr.height}px`;
+  if (view.scrollHeight === 0) return;
+  const scale = vr.height / view.scrollHeight;
+  diffBlocks.forEach((b, i) => {
+    const top = b.first.getBoundingClientRect().top - vr.top + view.scrollTop;
+    const bottom = b.last.getBoundingClientRect().bottom - vr.top + view.scrollTop;
+    const mark = document.createElement("div");
+    mark.className = "diff-overview-mark " + b.kind;
+    mark.style.top = `${top * scale}px`;
+    mark.style.height = `${Math.max(3, (bottom - top) * scale)}px`;
+    mark.addEventListener("click", () => jumpToDiff(i));
+    ov.appendChild(mark);
+  });
+}
+
+function updateDiffNav() {
+  const nav = $("#native-diff-nav");
+  if (!nav) return;
+  nav.hidden = diffBlocks.length === 0;
+  $("#diff-nav-count").textContent =
+    diffJumpIndex < 0 ? `${diffBlocks.length} 处` : `${diffJumpIndex + 1}/${diffBlocks.length}`;
+}
+
+function jumpDiff(delta: number) {
+  const n = diffBlocks.length;
+  if (n === 0) return;
+  jumpToDiff(diffJumpIndex < 0 ? (delta > 0 ? 0 : n - 1) : (diffJumpIndex + delta + n) % n);
+}
+
+function jumpToDiff(index: number) {
+  const target = diffBlocks[index]?.first;
+  if (!target) return;
+  diffJumpIndex = index;
+  const view = $<HTMLDivElement>("#native-diff-content");
+  // 同步移动当前行（光标）高亮到跳转目标变更块
+  view.querySelectorAll(".diff-aligned-row.current").forEach((el) => el.classList.remove("current"));
+  target.classList.add("current");
+  const top = target.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 24;
+  view.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  updateDiffNav();
+}
+
+$<HTMLButtonElement>("#diff-prev-btn").addEventListener("click", () => jumpDiff(-1));
+$<HTMLButtonElement>("#diff-next-btn").addEventListener("click", () => jumpDiff(1));
 
 async function showDiffText(title: string, text: string) {
   try {
@@ -750,20 +1133,6 @@ function revisionStatusDisplay(f: RevisionFile, all: RevisionFile[]): RevStatusD
   return { label: ACTION_LABELS[f.action] || f.action, cls: f.action };
 }
 
-type RevisionDiffState = {
-  path: string;
-  revision: string;
-  full: Promise<string>;
-};
-let revisionDiffState: RevisionDiffState | null = null;
-let revisionContext: { path: string; revision: string } | null = null;
-let revisionListSeq = 0;
-let activeRevisionFile: string | null = null;
-let revisionView: "tree" | "flat" = "flat";
-let revisionFiles: RevisionFile[] = [];
-let revisionCollapsed = new Set<string>();
-let revisionSeenDirs = new Set<string>();
-
 // 整次提交的 diff 文本按 "Index: " 切分成单文件片段
 function extractDiffSection(full: string, repoPath: string, isDir: boolean): string | null {
   const target = repoPath.replace(/^\/+/, "").replace(/\/+$/, "");
@@ -791,65 +1160,132 @@ function extractDiffSection(full: string, repoPath: string, isDir: boolean): str
   return fuzzy ? fuzzy.text : null;
 }
 
-async function openRevisionChanges(path: string, revision: string) {
-  revisionContext = { path, revision };
-  activeRevisionFile = null;
-  revisionFiles = [];
-  revisionCollapsed = new Set<string>();
-  revisionSeenDirs = new Set<string>();
-  revisionDiffState = null;
-  const seq = ++revisionListSeq;
-  const tab = $<HTMLButtonElement>("#pane-tab-revision");
-  const label = $<HTMLSpanElement>("#revision-tab-label");
-  tab.hidden = false;
-  label.textContent = `r${revision} 变更`;
+interface RevisionTabState {
+  key: string;
+  revision: string;
+  lookupPath: string;
+  wcRoot: string;
+  files: RevisionFile[];
+  loaded: boolean;
+  error: string;
+  collapsed: Set<string>;
+  seenDirs: Set<string>;
+  activeFile: string | null;
+  view: "tree" | "flat";
+  fullDiff: Promise<string> | null;
+  loadSeq: number;
+  btn: HTMLButtonElement;
+  label: HTMLSpanElement;
+}
+
+let revisionTabs: RevisionTabState[] = [];
+let activeRevisionKey: string | null = null;
+let revisionLoadSeq = 0;
+
+function activeRevisionTab(): RevisionTabState | null {
+  return revisionTabs.find((t) => t.key === activeRevisionKey) || null;
+}
+
+function syncRevisionViewButtons() {
+  const st = activeRevisionTab();
+  const view = st ? st.view : "flat";
+  document.querySelectorAll<HTMLButtonElement>(".view-btn[data-rev-view]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.revView === view);
+  });
+}
+
+function switchRevisionTab(key: string) {
+  if (!revisionTabs.some((t) => t.key === key)) return;
+  activeRevisionKey = key;
   switchTreeTab("revision");
-  const list = $<HTMLDivElement>("#revision-list");
-  const empty = $("#revision-empty");
-  empty.hidden = true;
-  list.innerHTML = `<div class="detail-placeholder" style="padding:16px">加载中...</div>`;
+}
+
+async function openRevisionChanges(path: string, revision: string) {
+  const wcRoot = current ? current.path : "";
+  const key = `${wcRoot}::${revision}`;
+  let st = revisionTabs.find((t) => t.key === key);
+  if (!st) {
+    const btn = document.createElement("button");
+    btn.className = "pane-tab";
+    const label = document.createElement("span");
+    label.textContent = `r${revision} 变更`;
+    const close = document.createElement("span");
+    close.className = "tab-close";
+    close.title = "关闭";
+    close.textContent = "×";
+    btn.append(label, close);
+    const state: RevisionTabState = {
+      key,
+      revision,
+      lookupPath: path,
+      wcRoot,
+      files: [],
+      loaded: false,
+      error: "",
+      collapsed: new Set<string>(),
+      seenDirs: new Set<string>(),
+      activeFile: null,
+      view: "flat",
+      fullDiff: null,
+      loadSeq: 0,
+      btn,
+      label,
+    };
+    close.addEventListener("click", (ev: MouseEvent) => {
+      ev.stopPropagation();
+      closeRevisionTab(state.key);
+    });
+    btn.addEventListener("click", () => switchRevisionTab(state.key));
+    revisionTabs.push(state);
+    $<HTMLSpanElement>("#revision-tabs").appendChild(btn);
+    st = state;
+  }
+  activeRevisionKey = key;
+  if (st.loaded) {
+    switchTreeTab("revision");
+    return;
+  }
+  st.error = "";
+  const seq = ++revisionLoadSeq;
+  st.loadSeq = seq;
+  switchTreeTab("revision");
   try {
     const files = await SVNService.revisionFiles(path, revision);
-    if (seq !== revisionListSeq) return;
-    label.textContent = `r${revision} 变更 (${files.length})`;
-    revisionFiles = files;
-    if (files.length === 0) {
-      list.innerHTML = "";
-      empty.hidden = false;
-      return;
-    }
-    revisionDiffState = { path, revision, full: SVNService.diffRevision(path, revision) };
+    if (!revisionTabs.includes(st) || st.loadSeq !== seq) return;
+    st.loaded = true;
+    st.files = files;
+    st.label.textContent = `r${revision} 变更 (${files.length})`;
+    st.fullDiff = SVNService.diffRevision(path, revision);
     // 避免未处理的 Promise 拒绝
-    revisionDiffState.full.catch(() => {});
-    renderRevisionList();
+    st.fullDiff.catch(() => {});
+    if (activeRevisionKey === key && !$("#revision-pane").hidden) renderRevisionList();
   } catch (e) {
-    if (seq !== revisionListSeq) return;
-    label.textContent = `r${revision} 变更`;
-    list.innerHTML = `<div class="detail-placeholder" style="padding:16px">${esc(errorText(e))}</div>`;
+    if (!revisionTabs.includes(st) || st.loadSeq !== seq) return;
+    st.loaded = false;
+    st.error = errorText(e);
+    st.label.textContent = `r${revision} 变更`;
+    if (activeRevisionKey === key && !$("#revision-pane").hidden) renderRevisionList();
   }
 }
 
-function closeRevisionTab() {
-  const tab = $<HTMLButtonElement>("#pane-tab-revision");
-  if (tab.hidden) return;
-  const wasActive = tab.classList.contains("active");
-  revisionListSeq++;
-  revisionContext = null;
-  activeRevisionFile = null;
-  revisionFiles = [];
-  revisionCollapsed = new Set<string>();
-  revisionSeenDirs = new Set<string>();
-  tab.hidden = true;
-  const list = $<HTMLDivElement>("#revision-list");
-  list.innerHTML = "";
-  $("#revision-empty").hidden = true;
-  if (wasActive) switchTreeTab("changes");
+function closeRevisionTab(key: string) {
+  const idx = revisionTabs.findIndex((t) => t.key === key);
+  if (idx < 0) return;
+  const [removed] = revisionTabs.splice(idx, 1);
+  removed?.btn.remove();
+  if (activeRevisionKey !== key) return;
+  const next = revisionTabs[idx] ?? revisionTabs[idx - 1] ?? null;
+  activeRevisionKey = next ? next.key : null;
+  if (next && !$("#revision-pane").hidden) {
+    syncRevisionViewButtons();
+    renderRevisionList();
+    for (const t of revisionTabs) {
+      t.btn.classList.toggle("active", t.key === activeRevisionKey);
+    }
+  } else if (!$("#revision-pane").hidden) {
+    switchTreeTab("changes");
+  }
 }
-
-$<HTMLSpanElement>("#revision-tab-close").addEventListener("click", (ev: MouseEvent) => {
-  ev.stopPropagation();
-  closeRevisionTab();
-});
 
 interface RevNode {
   key: string;
@@ -902,6 +1338,7 @@ function createRevisionRow(opts: {
   label: string;
   isDir: boolean;
   status?: RevStatusDisplay;
+  active?: boolean;
   depth: number;
   collapsible: boolean;
   collapsed: boolean;
@@ -910,8 +1347,7 @@ function createRevisionRow(opts: {
   onDblClick?: () => void;
 }): HTMLDivElement {
   const row = document.createElement("div");
-  row.className =
-    "status-row" + (opts.key === activeRevisionFile ? " active" : "") + (opts.isDir ? " is-dir" : "");
+  row.className = "status-row" + (opts.active ? " active" : "") + (opts.isDir ? " is-dir" : "");
   row.dataset.path = opts.key;
 
   const checkHolder = document.createElement("span");
@@ -968,27 +1404,43 @@ function setActiveRevisionRow(key: string) {
 
 function renderRevisionList() {
   const list = $<HTMLDivElement>("#revision-list");
-  const ctx = revisionContext;
-  if (!ctx) return;
+  const st = activeRevisionTab();
+  const empty = $("#revision-empty");
   list.innerHTML = "";
-  if (revisionFiles.length === 0) return;
+  if (!st) {
+    empty.hidden = true;
+    return;
+  }
+  if (!st.loaded) {
+    empty.hidden = true;
+    list.innerHTML = st.error
+      ? `<div class="detail-placeholder" style="padding:16px">${esc(st.error)}</div>`
+      : `<div class="detail-placeholder" style="padding:16px">加载中...</div>`;
+    return;
+  }
+  if (st.files.length === 0) {
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
   const selectFile = (f: RevisionFile) => {
-    activeRevisionFile = f.path.replace(/^\/+/, "");
-    setActiveRevisionRow(activeRevisionFile);
+    st.activeFile = f.path.replace(/^\/+/, "");
+    setActiveRevisionRow(st.activeFile);
   };
   const openFile = (f: RevisionFile) => {
     selectFile(f);
-    void openRevisionFileDiff(ctx.path, ctx.revision, f);
+    void openRevisionFileDiff(st, f);
   };
 
-  if (revisionView === "flat") {
-    for (const f of revisionFiles) {
+  if (st.view === "flat") {
+    for (const f of st.files) {
       const key = f.path.replace(/^\/+/, "");
       const row = createRevisionRow({
         key,
         label: key,
         isDir: f.kind === "dir",
-        status: revisionStatusDisplay(f, revisionFiles),
+        status: revisionStatusDisplay(f, st.files),
+        active: key === st.activeFile,
         depth: 0,
         collapsible: false,
         collapsed: false,
@@ -1000,13 +1452,13 @@ function renderRevisionList() {
     return;
   }
 
-  const nodes = buildRevisionTree(revisionFiles);
+  const nodes = buildRevisionTree(st.files);
   const initDirs = (items: RevNode[]) => {
     for (const n of items) {
       if (n.isDir) {
-        if (!revisionSeenDirs.has(n.key)) {
-          revisionSeenDirs.add(n.key);
-          revisionCollapsed.add(n.key);
+        if (!st.seenDirs.has(n.key)) {
+          st.seenDirs.add(n.key);
+          st.collapsed.add(n.key);
         }
         initDirs(n.children);
       }
@@ -1016,17 +1468,19 @@ function renderRevisionList() {
 
   const renderNodes = (items: RevNode[], depth: number) => {
     for (const n of items) {
-      const isCollapsed = revisionCollapsed.has(n.key);
+      const isCollapsed = st.collapsed.has(n.key);
       const toggle = () => {
-        if (revisionCollapsed.has(n.key)) revisionCollapsed.delete(n.key);
-        else revisionCollapsed.add(n.key);
+        if (st.collapsed.has(n.key)) st.collapsed.delete(n.key);
+        else st.collapsed.add(n.key);
         renderRevisionList();
       };
+      const display = n.file ? revisionStatusDisplay(n.file, st.files) : undefined;
       const row = createRevisionRow({
         key: n.key,
         label: n.name,
         isDir: n.isDir,
-        status: n.file ? revisionStatusDisplay(n.file, revisionFiles) : undefined,
+        status: display,
+        active: n.key === st.activeFile,
         depth,
         collapsible: n.isDir,
         collapsed: isCollapsed,
@@ -1047,7 +1501,9 @@ function renderRevisionList() {
   renderNodes(nodes, 0);
 }
 
-async function openRevisionFileDiff(path: string, revision: string, f: RevisionFile) {
+async function openRevisionFileDiff(st: RevisionTabState, f: RevisionFile) {
+  const path = st.lookupPath;
+  const revision = st.revision;
   let text = "";
   // 优先单文件查询，SVN 能识别复制/移动来源并给出真实变更差异
   try {
@@ -1058,10 +1514,9 @@ async function openRevisionFileDiff(path: string, revision: string, f: RevisionF
   if (!text || text.trim() === "该文件在此版本没有文本差异" || text.trim() === "该版本没有文本差异") {
     // 回退：从整次提交 diff 中截取对应文件的片段
     text = "";
-    const state = revisionDiffState;
-    if (state && state.path === path && state.revision === revision) {
+    if (st.fullDiff) {
       try {
-        const full = await state.full;
+        const full = await st.fullDiff;
         const section = extractDiffSection(full, f.path, f.kind === "dir");
         if (section) text = section;
       } catch {
@@ -1448,7 +1903,19 @@ async function initDiffWindow() {
     renderDiffInto(view, text, headerEl);
   } catch (e) {
     view.innerHTML = `<div class="detail-placeholder">${esc(errorText(e))}</div>`;
+    updateDiffNav();
   }
+  // 同 IDEA：F7 / Shift+F7 跳到下一个/上一个差异；Mac 上额外支持 ⌥↓ / ⌥↑
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "F7") {
+      e.preventDefault();
+      jumpDiff(e.shiftKey ? -1 : 1);
+    } else if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      jumpDiff(e.key === "ArrowDown" ? 1 : -1);
+    }
+  });
+  window.addEventListener("resize", drawDiffOverview);
 }
 
 if (new URLSearchParams(location.search).has("diff")) {

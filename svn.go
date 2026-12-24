@@ -539,7 +539,8 @@ func (s *SVNService) Commit(ctx context.Context, paths []string, message string)
 // Diff returns the local diff of a path.
 // Unversioned files are shown as a new-file diff so they can be previewed too.
 func (s *SVNService) Diff(ctx context.Context, path string) (string, error) {
-	out, err := runSvn(ctx, "diff", "--", path)
+	// 使用超大上下文，Diff 窗口展示文件全部内容
+	out, err := runSvn(ctx, "diff", "-x", "-U1000000", "--", path)
 	if err != nil {
 		if synthetic, ok := unversionedDiff(path); ok {
 			return synthetic, nil
@@ -603,7 +604,7 @@ func (s *SVNService) DiffRevision(ctx context.Context, path string, revision str
 		return "", errors.New("缺少版本号")
 	}
 	target := repoRootURL(ctx, path)
-	args := []string{"diff", "-c", revision}
+	args := []string{"diff", "-c", revision, "-x", "-U1000000"}
 	if target != "" {
 		args = append(args, "--", target)
 	}
@@ -672,7 +673,7 @@ func (s *SVNService) DiffRevisionFile(ctx context.Context, path string, revision
 	}
 	// 带 peg 版本，确保历史路径（如改名、复制来源）定位到该版本
 	target := root + "/" + strings.TrimLeft(filePath, "/") + "@" + revision
-	out, err := runSvn(ctx, "diff", "-c", revision, "--", target)
+	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", target)
 	if err == nil && strings.TrimSpace(out) == "" {
 		out = "该文件在此版本没有文本差异"
 	}

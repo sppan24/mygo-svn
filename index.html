@@ -51,10 +51,7 @@
               <div class="pane-tabs">
                 <button class="pane-tab active" data-tree-tab="files">全部文件</button>
                 <button class="pane-tab" data-tree-tab="changes">改动文件 <span id="changes-count" class="muted"></span></button>
-                <button class="pane-tab" id="pane-tab-revision" data-tree-tab="revision" hidden>
-                  <span id="revision-tab-label">版本变更</span>
-                  <span id="revision-tab-close" class="tab-close" title="关闭">×</span>
-                </button>
+                <span id="revision-tabs" class="revision-tabs"></span>
               </div>
               <div id="files-pane" class="tree-pane">
                 <div class="table-head">
@@ -158,6 +155,12 @@
     <div id="native-diff" class="native-diff" hidden>
       <div id="native-diff-header" class="diff-file-header mono" hidden></div>
       <div id="native-diff-content" class="diff-content mono"></div>
+      <div id="native-diff-overview" class="diff-overview"></div>
+      <div id="native-diff-nav" class="diff-nav" hidden>
+        <button id="diff-prev-btn" class="diff-nav-btn" title="上一个差异 (Shift+F7 / ⌥↑)">↑</button>
+        <span id="diff-nav-count" class="diff-nav-count"></span>
+        <button id="diff-next-btn" class="diff-nav-btn" title="下一个差异 (F7 / ⌥↓)">↓</button>
+      </div>
     </div>
 
     <!-- 通用确认/消息 -->
