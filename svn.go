@@ -111,8 +111,36 @@ func (s *SVNService) saveLocked() error {
 	return os.WriteFile(s.file, data, 0o644)
 }
 
+var (
+	svnPathOnce sync.Once
+	svnPath     string
+)
+
+// Finder 启动的应用 PATH 不含 Homebrew 目录，需要主动查找 svn。
+func svnBinary() string {
+	svnPathOnce.Do(func() {
+		if p, err := exec.LookPath("svn"); err == nil {
+			svnPath = p
+			return
+		}
+		for _, c := range []string{
+			"/opt/homebrew/bin/svn",
+			"/usr/local/bin/svn",
+			"/usr/bin/svn",
+			"/opt/local/bin/svn",
+		} {
+			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+				svnPath = c
+				return
+			}
+		}
+		svnPath = "svn"
+	})
+	return svnPath
+}
+
 func runSvn(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "svn", args...)
+	cmd := exec.CommandContext(ctx, svnBinary(), args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
