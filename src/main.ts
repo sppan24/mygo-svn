@@ -169,7 +169,7 @@ async function runTask<T>(text: string, fn: () => Promise<T>): Promise<T | undef
   try {
     return await fn();
   } catch (e) {
-    showMessage("操作失败", errorText(e));
+    toast("操作失败：" + errorText(e), true);
     return undefined;
   } finally {
     busy = false;
@@ -1382,28 +1382,28 @@ async function showDiffText(title: string, text: string) {
     // 同一工作副本中标题相同（同一文件、同一版本）的 Diff 复用同一个窗口
     await SVNService.openDiffWindow(`${current?.path ?? ""}::${title}`, title, text);
   } catch (e) {
-    await showMessage("打开 Diff 窗口失败", errorText(e));
+    toast("打开 Diff 窗口失败：" + errorText(e), true);
   }
 }
 
 async function openLocalDiff(entry: TreeEntry) {
   if (entry.status === "ignored") {
-    await showMessage("无法查看差异", "已忽略的文件不显示差异");
+    toast("无法查看差异：已忽略的文件不显示差异", true);
     return;
   }
   if (entry.status === "missing") {
-    await showMessage("无法查看差异", "文件已缺失，可还原或标记删除");
+    toast("无法查看差异：文件已缺失，可还原或标记删除", true);
     return;
   }
   try {
     const text = await SVNService.diff(entry.path);
     if (text.trim() === "没有本地差异") {
-      await showMessage("没有本地差异", "该文件没有本地差异（可在日志中查看版本变更）");
+      toast("该文件没有本地差异（可在日志中查看版本变更）");
       return;
     }
     await showDiffText(entry.relPath, text);
   } catch (e) {
-    await showMessage("查看 Diff 失败", errorText(e));
+    toast("查看 Diff 失败：" + errorText(e), true);
   }
 }
 
@@ -1839,7 +1839,7 @@ async function openRevisionFileLog(st: RevisionTabState, key: string) {
   try {
     openFileLogTab(await revisionItemTarget(st, key));
   } catch (e) {
-    await showMessage("打开文件日志失败", errorText(e));
+    toast("打开文件日志失败：" + errorText(e), true);
   }
 }
 
@@ -1870,7 +1870,7 @@ async function openRevisionFileDiff(st: RevisionTabState, f: RevisionFile) {
     }
   }
   if (!text) {
-    await showMessage("没有文本差异", "该文件在此版本没有文本差异");
+    toast("该文件在此版本没有文本差异");
     return;
   }
   await showDiffText(`r${revision} · ${relToWc(st.wcPrefix, f.path)}`, text);
@@ -2119,13 +2119,13 @@ async function openPathRevisionDiff(path: string, relPath: string, revision: str
   try {
     const text = await SVNService.diffFile(path, revision);
     if (text.trim() === "该文件在此版本没有文本差异") {
-      await showMessage("没有文本差异", "该版本没有文本差异");
+      toast("该版本没有文本差异");
       return;
     }
     const name = relPath.replace(/@\d+$/, "");
     await showDiffText(`r${revision} · ${name === "." ? "整个工作副本" : name}`, text);
   } catch (e) {
-    await showMessage("查看 Diff 失败", errorText(e));
+    toast("查看 Diff 失败：" + errorText(e), true);
   }
 }
 
@@ -2184,7 +2184,7 @@ $("#btn-open").addEventListener("click", async () => {
     const target = wcs.find((w) => w.path === wc.path) || wc;
     await selectWorkingCopy(target);
   } catch (e) {
-    showMessage("打开失败", errorText(e));
+    toast("打开失败：" + errorText(e), true);
   }
 });
 
@@ -2212,7 +2212,7 @@ $("#btn-update").addEventListener("click", async () => {
     return res;
   });
   if (out !== undefined) {
-    await showMessage("更新完成", out || "更新完成");
+    toast(out || "更新完成");
   }
 });
 
@@ -2302,7 +2302,7 @@ $("#btn-do-commit").addEventListener("click", async () => {
   });
   if (ok !== undefined) {
     closeModal("#commit-modal");
-    await showMessage("提交成功", ok || "提交完成");
+    toast(ok || "提交完成");
   }
 });
 
@@ -2407,7 +2407,7 @@ $("#btn-do-checkout").addEventListener("click", async () => {
   const normalized = dest.replace(/\/+$/, "");
   const found = wcs.find((w) => w.path === normalized || w.path.endsWith("/" + normalized) || normalized.endsWith("/" + w.path));
   if (found) await selectWorkingCopy(found);
-  await showMessage("检出完成", ok || "检出完成");
+  toast(ok || "检出完成");
 });
 
 /* ---------- 关闭弹窗 ---------- */

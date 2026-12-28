@@ -607,9 +607,11 @@ body.diff-only #app { display: none !important; }
   z-index: 100;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
   max-width: 70vw;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-height: 40vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: center;
 }
 .toast.error { background: var(--danger); }
 
