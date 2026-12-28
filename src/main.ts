@@ -1412,13 +1412,36 @@ const ACTION_LABELS: Record<string, string> = { A: "新增", M: "修改", D: "�
 type RevStatusDisplay = { label: string; cls: string; source?: string };
 
 // 带 copyfrom 的新增/替换：同一次提交中来源路径被删除则识别为移动，否则为复制
-function revisionStatusDisplay(f: RevisionFile, all: RevisionFile[]): RevStatusDisplay {
+// 工作副本 URL 相对仓库根的前缀，用于把仓库路径裁成从当前工作副本开始的相对路径
+function wcRepoPrefix(wc: WorkingCopy | null): string {
+  if (!wc || !wc.url || !wc.repoRoot) return "";
+  const url = decodeURIComponent(wc.url).replace(/\/+$/, "");
+  const root = decodeURIComponent(wc.repoRoot).replace(/\/+$/, "");
+  if (!url.startsWith(root + "/")) return "";
+  return url.slice(root.length);
+}
+
+function inWcScope(prefix: string, repoPath: string): boolean {
+  if (!prefix) return true;
+  const p = "/" + repoPath.replace(/^\/+/, "");
+  return p === prefix || p.startsWith(prefix + "/");
+}
+
+function relToWc(prefix: string, repoPath: string): string {
+  const p = "/" + repoPath.replace(/^\/+/, "");
+  if (prefix && p === prefix) return ".";
+  if (prefix && p.startsWith(prefix + "/")) return p.slice(prefix.length + 1);
+  return p.replace(/^\/+/, "");
+}
+
+function revisionStatusDisplay(f: RevisionFile, all: RevisionFile[], prefix: string): RevStatusDisplay {
   if ((f.action === "A" || f.action === "R") && f.copyFromPath) {
     const src = f.copyFromPath.replace(/^\/+/, "");
     const isMove = all.some((o) => o.action === "D" && o.path.replace(/^\/+/, "") === src);
+    const source = relToWc(prefix, f.copyFromPath);
     return isMove
-      ? { label: "移动", cls: "MV", source: f.copyFromPath }
-      : { label: "复制", cls: "CP", source: f.copyFromPath };
+      ? { label: "移动", cls: "MV", source }
+      : { label: "复制", cls: "CP", source };
   }
   return { label: ACTION_LABELS[f.action] || f.action, cls: f.action };
 }
@@ -1455,6 +1478,7 @@ interface RevisionTabState {
   revision: string;
   lookupPath: string;
   wcRoot: string;
+  wcPrefix: string;
   files: RevisionFile[];
   loaded: boolean;
   error: string;
@@ -1509,6 +1533,7 @@ async function openRevisionChanges(path: string, revision: string) {
       revision,
       lookupPath: path,
       wcRoot,
+      wcPrefix: wcRepoPrefix(current),
       files: [],
       loaded: false,
       error: "",
@@ -1540,14 +1565,11 @@ async function openRevisionChanges(path: string, revision: string) {
   st.loadSeq = seq;
   switchTreeTab("revision");
   try {
-    const files = await SVNService.revisionFiles(path, revision);
+    const files = await SVNService.revisionFiles(st.wcRoot || path, revision);
     if (!revisionTabs.includes(st) || st.loadSeq !== seq) return;
     st.loaded = true;
-    st.files = files;
-    st.label.textContent = `r${revision} 变更 (${files.length})`;
-    st.fullDiff = SVNService.diffRevision(path, revision);
-    // 避免未处理的 Promise 拒绝
-    st.fullDiff.catch(() => {});
+    st.files = files.filter((f) => inWcScope(st.wcPrefix, f.path));
+    st.label.textContent = `r${revision} 变更 (${st.files.length})`;
     if (activeRevisionKey === key && !$("#revision-pane").hidden) renderRevisionList();
   } catch (e) {
     if (!revisionTabs.includes(st) || st.loadSeq !== seq) return;
@@ -1579,12 +1601,12 @@ interface RevNode {
   children: RevNode[];
 }
 
-function buildRevisionTree(files: RevisionFile[]): RevNode[] {
+function buildRevisionTree(files: RevisionFile[], prefix: string): RevNode[] {
   const root: RevNode = { key: "", name: "", isDir: true, file: null, children: [] };
   const map = new Map<string, RevNode>();
   map.set("", root);
   for (const f of files) {
-    const rel = f.path.replace(/^\/+/, "").replace(/\/+$/, "");
+    const rel = relToWc(prefix, f.path).replace(/\/+$/, "");
     if (!rel) continue;
     const parts = rel.split("/");
     let key = "";
@@ -1709,9 +1731,11 @@ function renderRevisionList() {
     return;
   }
   empty.hidden = true;
+  const prefix = st.wcPrefix;
+  const activeDisplay = st.activeFile ? relToWc(prefix, st.activeFile) : null;
   const selectFile = (f: RevisionFile) => {
     st.activeFile = f.path.replace(/^\/+/, "");
-    setActiveRevisionRow(st.activeFile);
+    setActiveRevisionRow(relToWc(prefix, f.path));
   };
   const openFile = (f: RevisionFile) => {
     selectFile(f);
@@ -1726,13 +1750,13 @@ function renderRevisionList() {
 
   if (st.view === "flat") {
     for (const f of st.files) {
-      const key = f.path.replace(/^\/+/, "");
+      const key = relToWc(prefix, f.path);
       const row = createRevisionRow({
         key,
         label: key,
         isDir: f.kind === "dir",
-        status: revisionStatusDisplay(f, st.files),
-        active: key === st.activeFile,
+        status: revisionStatusDisplay(f, st.files, prefix),
+        active: key === activeDisplay,
         depth: 0,
         collapsible: false,
         collapsed: false,
@@ -1745,7 +1769,7 @@ function renderRevisionList() {
     return;
   }
 
-  const nodes = buildRevisionTree(st.files);
+  const nodes = buildRevisionTree(st.files, prefix);
   const initDirs = (items: RevNode[]) => {
     for (const n of items) {
       if (n.isDir) {
@@ -1767,13 +1791,13 @@ function renderRevisionList() {
         else st.collapsed.add(n.key);
         renderRevisionList();
       };
-      const display = n.file ? revisionStatusDisplay(n.file, st.files) : undefined;
+      const display = n.file ? revisionStatusDisplay(n.file, st.files, prefix) : undefined;
       const row = createRevisionRow({
         key: n.key,
         label: n.name,
         isDir: n.isDir,
         status: display,
-        active: n.key === st.activeFile,
+        active: n.key === activeDisplay,
         depth,
         collapsible: n.isDir,
         collapsed: isCollapsed,
@@ -1800,7 +1824,8 @@ async function revisionItemTarget(st: RevisionTabState, key: string) {
   const rf = st.files.find((f) => f.path.replace(/^\/+/, "") === key);
   const peg = rf?.action === "D" ? String(Number(st.revision) - 1) : st.revision;
   const path = await SVNService.fileURL(st.lookupPath, "/" + key, peg);
-  return { path, relPath: `${key}@${peg}`, name: `${key.split("/").pop()}@${peg}` };
+  const rel = relToWc(st.wcPrefix, key);
+  return { path, relPath: `${rel}@${peg}`, name: `${rel.split("/").pop()}@${peg}` };
 }
 
 async function openRevisionFileLog(st: RevisionTabState, key: string) {
@@ -1824,21 +1849,24 @@ async function openRevisionFileDiff(st: RevisionTabState, f: RevisionFile) {
   if (!text || text.trim() === "该文件在此版本没有文本差异" || text.trim() === "该版本没有文本差异") {
     // 回退：从整次提交 diff 中截取对应文件的片段
     text = "";
-    if (st.fullDiff) {
-      try {
-        const full = await st.fullDiff;
-        const section = extractDiffSection(full, f.path, f.kind === "dir");
-        if (section) text = section;
-      } catch {
-        // 忽略，下面按无差异处理
+    try {
+      // 整仓 diff 较慢，仅在单文件查询失败时才按需获取
+      if (!st.fullDiff) {
+        st.fullDiff = SVNService.diffRevision(st.lookupPath, st.revision);
+        st.fullDiff.catch(() => {});
       }
+      const full = await st.fullDiff;
+      const section = extractDiffSection(full, f.path, f.kind === "dir");
+      if (section) text = section;
+    } catch {
+      // 忽略，下面按无差异处理
     }
   }
   if (!text) {
     await showMessage("没有文本差异", "该文件在此版本没有文本差异");
     return;
   }
-  await showDiffText(`r${revision} · ${f.path.replace(/^\/+/, "")}`, text);
+  await showDiffText(`r${revision} · ${relToWc(st.wcPrefix, f.path)}`, text);
 }
 
 async function loadLog(target?: { path: string; relPath: string }) {
@@ -2079,13 +2107,6 @@ $<HTMLDivElement>("#filelog-list").addEventListener("scroll", (ev) => {
   if (st) st.scroll = (ev.currentTarget as HTMLDivElement).scrollTop;
 });
 
-// 工作副本相对路径 → 仓库相对路径，让各入口打开的同一文件同一版本 Diff 标题一致
-function repoRelPath(relPath: string): string {
-  const root = current?.repoRoot ?? "";
-  const prefix = root && current!.url.startsWith(root) ? decodeURIComponent(current!.url.slice(root.length)) : "";
-  return [prefix.replace(/^\/+|\/+$/g, ""), relPath === "." ? "" : relPath].filter(Boolean).join("/") || relPath;
-}
-
 // path 为本地路径或带 peg 的仓库 URL；查看它在某个版本的改动
 async function openPathRevisionDiff(path: string, relPath: string, revision: string) {
   try {
@@ -2094,7 +2115,7 @@ async function openPathRevisionDiff(path: string, relPath: string, revision: str
       await showMessage("没有文本差异", "该版本没有文本差异");
       return;
     }
-    const name = path.includes("://") ? relPath.replace(/@\d+$/, "") : repoRelPath(relPath);
+    const name = relPath.replace(/@\d+$/, "");
     await showDiffText(`r${revision} · ${name === "." ? "整个工作副本" : name}`, text);
   } catch (e) {
     await showMessage("查看 Diff 失败", errorText(e));

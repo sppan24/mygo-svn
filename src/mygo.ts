@@ -118,7 +118,7 @@ export const SVNService = {
   remove: bind<[string], void>("SVNService.Remove", (path: string) => [path]),
   /** Revert discards local modifications of paths. */
   revert: bind<[string[]], string>("SVNService.Revert", (paths: string[]) => [paths]),
-  /** RevisionFiles lists the files changed in one revision. */
+  /** RevisionFiles lists the files changed in one revision within the current working copy. */
   revisionFiles: bind<[string, string], RevisionFile[]>("SVNService.RevisionFiles", (path: string, revision: string) => [path, revision]),
   /**
    * Status returns changed entries of a working copy.

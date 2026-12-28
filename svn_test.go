@@ -113,7 +113,7 @@ func TestSVNBasics(t *testing.T) {
 	if err != nil || !strings.Contains(revDiff, "+hello world") || !strings.Contains(revDiff, "new.txt") || !strings.Contains(revDiff, "+new") {
 		t.Fatalf("DiffRevision: %v %q", err, revDiff)
 	}
-	revFiles, err := svc.RevisionFiles(ctx, filepath.Join(dest, "hello.txt"), "2")
+	revFiles, err := svc.RevisionFiles(ctx, dest, "2")
 	if err != nil || len(revFiles) != 2 {
 		t.Fatalf("RevisionFiles: %v %+v", err, revFiles)
 	}

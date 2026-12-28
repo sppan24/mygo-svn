@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,22 +21,22 @@ import (
 
 // WorkingCopy is a local SVN working copy remembered by the app.
 type WorkingCopy struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Revision  string `json:"revision"`
-	RepoRoot  string `json:"repoRoot"`
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Revision string `json:"revision"`
+	RepoRoot string `json:"repoRoot"`
 }
 
 // StatusEntry is one item reported by svn status.
 type StatusEntry struct {
-	Path        string `json:"path"`
-	RelPath     string `json:"relPath"`
-	Status      string `json:"status"`
-	PropStatus  string `json:"propStatus"`
-	Revision    string `json:"revision"`
-	Kind        string `json:"kind"`
-	Conflicted  bool   `json:"conflicted"`
+	Path       string `json:"path"`
+	RelPath    string `json:"relPath"`
+	Status     string `json:"status"`
+	PropStatus string `json:"propStatus"`
+	Revision   string `json:"revision"`
+	Kind       string `json:"kind"`
+	Conflicted bool   `json:"conflicted"`
 }
 
 // TreeEntry is one file or directory in the working copy tree.
@@ -172,10 +173,10 @@ func runSvn(ctx context.Context, args ...string) (string, error) {
 
 type infoXML struct {
 	Entry struct {
-		Kind      string `xml:"kind,attr"`
-		Revision  string `xml:"revision,attr"`
-		URL       string `xml:"url"`
-		RepoRoot  string `xml:"repository>root"`
+		Kind     string `xml:"kind,attr"`
+		Revision string `xml:"revision,attr"`
+		URL      string `xml:"url"`
+		RepoRoot string `xml:"repository>root"`
 	} `xml:"entry"`
 }
 
@@ -208,9 +209,9 @@ func (s *SVNService) List() []WorkingCopy {
 // OpenDirectory asks the user for a directory and returns its path ("" if canceled).
 func (s *SVNService) OpenDirectory(ctx context.Context, title string) (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:      mygo.CallerWindow(ctx),
-		Title:       title,
-		Directory:   true,
+		Parent:            mygo.CallerWindow(ctx),
+		Title:             title,
+		Directory:         true,
 		CreateDirectories: true,
 	})
 	if err != nil || len(paths) == 0 {
@@ -647,6 +648,14 @@ func (s *SVNService) DiffRevision(ctx context.Context, path string, revision str
 	return out, err
 }
 
+type diffSummaryXML struct {
+	Entries []struct {
+		Kind string `xml:"kind,attr"`
+		Item string `xml:"item,attr"`
+		Path string `xml:",chardata"`
+	} `xml:"paths>path"`
+}
+
 type revisionFilesXML struct {
 	Entries []struct {
 		Paths []struct {
@@ -659,7 +668,19 @@ type revisionFilesXML struct {
 	} `xml:"logentry"`
 }
 
-// RevisionFiles lists the files changed in one revision.
+func inScopePath(scope string, p string) bool {
+	if scope == "" || scope == "/" {
+		return true
+	}
+	scope = "/" + strings.Trim(scope, "/")
+	if decoded, err := url.PathUnescape(scope); err == nil {
+		scope = decoded
+	}
+	p = strings.TrimRight(p, "/")
+	return p == scope || strings.HasPrefix(p, scope+"/")
+}
+
+// RevisionFiles lists the files changed in one revision within the current working copy.
 func (s *SVNService) RevisionFiles(ctx context.Context, path string, revision string) ([]RevisionFile, error) {
 	revision = strings.TrimSpace(revision)
 	if revision == "" {
@@ -668,6 +689,12 @@ func (s *SVNService) RevisionFiles(ctx context.Context, path string, revision st
 	root := repoRootURL(ctx, path)
 	if root == "" {
 		return nil, errors.New("无法确定仓库根地址")
+	}
+	// path 是应用记录的工作副本目录（可能只是 svn 工作副本的子树），只保留该目录范围内的变更
+	scope := ""
+	if rel, err := runSvn(ctx, "info", "--show-item", "relative-url", "--", path); err == nil {
+		scope = strings.TrimRight(strings.TrimSpace(rel), "/")
+		scope = strings.TrimPrefix(scope, "^")
 	}
 	out, err := runSvn(ctx, "log", "--xml", "-v", "-r", revision, "--non-interactive", "--", root)
 	if err != nil {
@@ -688,6 +715,74 @@ func (s *SVNService) RevisionFiles(ctx context.Context, path string, revision st
 				CopyFromRev:  p.CopyFromRev,
 			})
 		}
+	}
+	if scope != "" {
+		filtered := res[:0]
+		for _, f := range res {
+			if inScopePath(scope, f.Path) {
+				filtered = append(filtered, f)
+			}
+		}
+		res = filtered
+	}
+	// svn log -v 对整体删除的目录只列出目录本身，按删除前的版本并行展开其子项
+	prev := "0"
+	if n, err := strconv.Atoi(revision); err == nil && n > 1 {
+		prev = strconv.Itoa(n - 1)
+	}
+	dirs := make([]RevisionFile, 0)
+	for _, f := range res {
+		if f.Action == "D" && f.Kind == "dir" {
+			dirs = append(dirs, f)
+		}
+	}
+	if len(dirs) == 0 {
+		return res, nil
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var extra []RevisionFile
+	sem := make(chan struct{}, 8)
+	for _, d := range dirs {
+		wg.Add(1)
+		go func(d RevisionFile) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			base := strings.TrimRight(strings.TrimSpace(d.Path), "/")
+			listTarget := root + "/" + strings.TrimLeft(base, "/") + "@" + prev
+			listOut, err := runSvn(ctx, "list", "-R", "--xml", "--non-interactive", "--", listTarget)
+			if err != nil {
+				return
+			}
+			var list listXML
+			if xml.Unmarshal([]byte(listOut), &list) != nil {
+				return
+			}
+			children := make([]RevisionFile, 0, len(list.List.Entries))
+			for _, c := range list.List.Entries {
+				name := strings.TrimLeft(strings.TrimSpace(c.Name), "/")
+				if name == "" {
+					continue
+				}
+				children = append(children, RevisionFile{Path: base + "/" + name, Action: "D", Kind: c.Kind})
+			}
+			mu.Lock()
+			extra = append(extra, children...)
+			mu.Unlock()
+		}(d)
+	}
+	wg.Wait()
+	seen := make(map[string]bool, len(res)+len(extra))
+	for _, f := range res {
+		seen[f.Path] = true
+	}
+	for _, f := range extra {
+		if seen[f.Path] {
+			continue
+		}
+		seen[f.Path] = true
+		res = append(res, f)
 	}
 	return res, nil
 }

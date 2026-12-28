@@ -115,3 +115,48 @@ func TestRevisionFilesDetectsMove(t *testing.T) {
 		t.Fatalf("unexpected deleted path: %+v", *deleted)
 	}
 }
+
+func TestRevisionFilesExpandsDeletedDir(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	mustRun(t, "svnadmin", "create", repo)
+	dest := filepath.Join(tmp, "wc")
+	if out, err := exec.Command("svn", "checkout", "file://"+repo, dest).CombinedOutput(); err != nil {
+		t.Fatalf("checkout: %v %s", err, out)
+	}
+	oldDir := filepath.Join(dest, "olddir")
+	if err := os.MkdirAll(filepath.Join(oldDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "sub", "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "svn", "add", oldDir)
+	mustRun(t, "svn", "commit", "-m", "init", dest)
+	mustRun(t, "svn", "rm", oldDir)
+	mustRun(t, "svn", "commit", "-m", "drop", dest)
+
+	svc := &SVNService{file: filepath.Join(tmp, "wc.json")}
+	files, err := svc.RevisionFiles(ctx, dest, "2")
+	if err != nil {
+		t.Fatalf("RevisionFiles: %v", err)
+	}
+	got := map[string]string{}
+	for _, f := range files {
+		got[f.Path] = f.Kind
+	}
+	for path, kind := range map[string]string{
+		"/olddir":           "dir",
+		"/olddir/a.txt":     "file",
+		"/olddir/sub":       "dir",
+		"/olddir/sub/b.txt": "file",
+	} {
+		if got[path] != kind {
+			t.Fatalf("deleted path %s (%s) missing: %+v", path, kind, files)
+		}
+	}
+}
