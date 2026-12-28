@@ -1,16 +1,13 @@
 name: App Release
 
-# Push to main/master (or manual dispatch) builds arm64 + amd64 (arm64 by
+# Pushing a v* tag (or manual dispatch) builds arm64 + amd64 (arm64 by
 # default on dispatch), uploads dmg + zip artifacts, and creates a GitHub
-# Release with SHA256SUMS.
+# Release with SHA256SUMS. Ordinary pushes to main/master do not release.
 
 on:
   push:
-    branches: [main, master]
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -49,7 +46,9 @@ jobs:
         run: |
           set -euo pipefail
           CFG_VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.config.ts | head -1)"
-          if [ -n "${VERSION_INPUT:-}" ]; then
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${VERSION_INPUT:-}" ]; then
             VERSION="${VERSION_INPUT#v}"
           else
             LATEST="$(git tag --list 'v*' --sort=-v:refname | head -1 || true)"
