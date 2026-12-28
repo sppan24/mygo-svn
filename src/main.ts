@@ -1601,13 +1601,18 @@ interface RevNode {
   children: RevNode[];
 }
 
-function buildRevisionTree(files: RevisionFile[], prefix: string): RevNode[] {
-  const root: RevNode = { key: "", name: "", isDir: true, file: null, children: [] };
+function buildRevisionTree(files: RevisionFile[], prefix: string, rootName: string): RevNode[] {
+  const root: RevNode = { key: ".", name: rootName, isDir: true, file: null, children: [] };
   const map = new Map<string, RevNode>();
   map.set("", root);
   for (const f of files) {
     const rel = relToWc(prefix, f.path).replace(/\/+$/, "");
     if (!rel) continue;
+    if (rel === ".") {
+      root.file = f;
+      root.isDir = f.kind === "dir";
+      continue;
+    }
     const parts = rel.split("/");
     let key = "";
     let parent = root;
@@ -1636,7 +1641,7 @@ function buildRevisionTree(files: RevisionFile[], prefix: string): RevNode[] {
     for (const n of nodes) sortNodes(n.children);
   };
   sortNodes(root.children);
-  return root.children;
+  return [root];
 }
 
 function createRevisionRow(opts: {
@@ -1769,19 +1774,21 @@ function renderRevisionList() {
     return;
   }
 
-  const nodes = buildRevisionTree(st.files, prefix);
-  const initDirs = (items: RevNode[]) => {
+  const rootName = current?.name || st.wcRoot.split("/").pop() || "工作副本";
+  const nodes = buildRevisionTree(st.files, prefix, rootName);
+  const initDirs = (items: RevNode[], depth: number) => {
     for (const n of items) {
       if (n.isDir) {
-        if (!st.seenDirs.has(n.key)) {
+        // 根节点默认展开，只收起第一层以下的目录
+        if (!(depth === 0 && n.key === ".") && !st.seenDirs.has(n.key)) {
           st.seenDirs.add(n.key);
           st.collapsed.add(n.key);
         }
-        initDirs(n.children);
+        initDirs(n.children, depth + 1);
       }
     }
   };
-  initDirs(nodes);
+  initDirs(nodes, 0);
 
   const renderNodes = (items: RevNode[], depth: number) => {
     for (const n of items) {
