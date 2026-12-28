@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -75,7 +76,16 @@ type SVNService struct {
 	diffs    map[string]string
 	nextDiff int
 	diffWins map[string]diffWindow
+
+	logCache     ttlCache[[]LogEntry]
+	revFileCache ttlCache[[]RevisionFile]
+	diffCache    ttlCache[string]
 }
+
+const (
+	cacheTTL   = 5 * time.Minute
+	maxDiffLen = 2 << 20
+)
 
 // diffWindow 记录某个 key 对应的已打开 Diff 窗口，用于重复打开时复用
 type diffWindow struct {
@@ -272,6 +282,7 @@ func (s *SVNService) Remove(path string) error {
 
 // Refresh updates the saved revision info of all working copies.
 func (s *SVNService) Refresh(ctx context.Context) []WorkingCopy {
+	s.logCache.clear()
 	s.mu.Lock()
 	items := append([]WorkingCopy{}, s.items...)
 	s.mu.Unlock()
@@ -505,6 +516,7 @@ func (s *SVNService) Tree(ctx context.Context, root string) ([]TreeEntry, error)
 
 // Update runs svn update on a working copy.
 func (s *SVNService) Update(ctx context.Context, root string) (string, error) {
+	s.logCache.clear()
 	out, err := runSvn(ctx, "update", "--non-interactive", "--", root)
 	if out == "" && err == nil {
 		out = "已是最新版本"
@@ -566,6 +578,7 @@ func (s *SVNService) Commit(ctx context.Context, paths []string, message string)
 		return "", errors.New("没有要提交的文件")
 	}
 	args := append([]string{"commit", "--non-interactive", "-m", message, "--"}, paths...)
+	s.logCache.clear()
 	return runSvn(ctx, args...)
 }
 
@@ -637,6 +650,10 @@ func (s *SVNService) DiffRevision(ctx context.Context, path string, revision str
 		return "", errors.New("缺少版本号")
 	}
 	target := repoRootURL(ctx, path)
+	key := target + "\x00" + revision
+	if out, ok := s.diffCache.get(key); ok {
+		return out, nil
+	}
 	args := []string{"diff", "-c", revision, "-x", "-U1000000"}
 	if target != "" {
 		args = append(args, "--", target)
@@ -644,6 +661,9 @@ func (s *SVNService) DiffRevision(ctx context.Context, path string, revision str
 	out, err := runSvn(ctx, args...)
 	if err == nil && strings.TrimSpace(out) == "" {
 		out = "该版本没有文本差异"
+	}
+	if err == nil && len(out) <= maxDiffLen {
+		s.diffCache.set(key, out, cacheTTL, 50)
 	}
 	return out, err
 }
@@ -686,6 +706,18 @@ func (s *SVNService) RevisionFiles(ctx context.Context, path string, revision st
 	if revision == "" {
 		return nil, errors.New("缺少版本号")
 	}
+	key := strings.TrimRight(path, "/") + "\x00" + revision
+	if files, ok := s.revFileCache.get(key); ok {
+		return files, nil
+	}
+	files, err := s.revisionFilesUncached(ctx, path, revision)
+	if err == nil {
+		s.revFileCache.set(key, files, cacheTTL, 200)
+	}
+	return files, err
+}
+
+func (s *SVNService) revisionFilesUncached(ctx context.Context, path string, revision string) ([]RevisionFile, error) {
 	root := repoRootURL(ctx, path)
 	if root == "" {
 		return nil, errors.New("无法确定仓库根地址")
@@ -798,9 +830,16 @@ func (s *SVNService) DiffRevisionFile(ctx context.Context, path string, revision
 	if err != nil {
 		return "", err
 	}
+	key := target + "\x00" + revision
+	if out, ok := s.diffCache.get(key); ok {
+		return out, nil
+	}
 	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", target)
 	if err == nil && strings.TrimSpace(out) == "" {
 		out = "该文件在此版本没有文本差异"
+	}
+	if err == nil && len(out) <= maxDiffLen {
+		s.diffCache.set(key, out, cacheTTL, 50)
 	}
 	return out, err
 }
@@ -811,9 +850,17 @@ func (s *SVNService) DiffFile(ctx context.Context, path string, revision string)
 	if revision == "" {
 		return "", errors.New("缺少版本号")
 	}
-	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", logTargetURL(ctx, path))
+	target := logTargetURL(ctx, path)
+	key := target + "\x00" + revision
+	if out, ok := s.diffCache.get(key); ok {
+		return out, nil
+	}
+	out, err := runSvn(ctx, "diff", "-c", revision, "-x", "-U1000000", "--", target)
 	if err == nil && strings.TrimSpace(out) == "" {
 		out = "该文件在此版本没有文本差异"
+	}
+	if err == nil && len(out) <= maxDiffLen {
+		s.diffCache.set(key, out, cacheTTL, 50)
 	}
 	return out, err
 }
@@ -871,7 +918,15 @@ func (s *SVNService) Log(ctx context.Context, path string, limit int) ([]LogEntr
 		limit = 30
 	}
 	target := logTargetURL(ctx, path)
-	return s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "--", target})
+	key := target + "\x00" + fmt.Sprint(limit) + "\x00"
+	if logs, ok := s.logCache.get(key); ok {
+		return logs, nil
+	}
+	logs, err := s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "--", target})
+	if err == nil {
+		s.logCache.set(key, logs, cacheTTL, 200)
+	}
+	return logs, err
 }
 
 // LogMore returns older revisions for a path, starting below beforeRevision.
@@ -884,7 +939,15 @@ func (s *SVNService) LogMore(ctx context.Context, path string, limit int, before
 		return nil, errors.New("缺少有效的起始版本号")
 	}
 	target := logTargetURL(ctx, path)
-	return s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "-r", fmt.Sprintf("%d:1", start), "--", target})
+	key := target + "\x00" + fmt.Sprint(limit) + "\x00" + strconv.Itoa(start)
+	if logs, ok := s.logCache.get(key); ok {
+		return logs, nil
+	}
+	logs, err := s.runLog(ctx, []string{"log", "--xml", "--non-interactive", "-l", fmt.Sprint(limit), "-r", fmt.Sprintf("%d:1", start), "--", target})
+	if err == nil {
+		s.logCache.set(key, logs, cacheTTL, 200)
+	}
+	return logs, err
 }
 
 type listXML struct {
@@ -946,6 +1009,7 @@ func (s *SVNService) Checkout(ctx context.Context, url, dest string) (string, er
 	if err != nil {
 		return "", err
 	}
+	s.logCache.clear()
 	out, err := runSvn(ctx, "checkout", "--non-interactive", url, dest)
 	if err != nil {
 		return out, err
